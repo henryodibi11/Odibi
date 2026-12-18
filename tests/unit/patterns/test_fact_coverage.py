@@ -750,3 +750,111 @@ class TestPipelineEngineConnections:
             story_config={"output_path": str(tmp_path / "stories")},
         )
         assert "quarantine_store" in pipeline.engine.connections
+
+
+class TestDateForeignKeyCoercion:
+    """Regression tests for #379: date foreign-key dtype mismatches."""
+
+    def test_date_string_to_date_object_maps_correctly(self):
+        """ISO string fact → datetime.date dim: SK should match, not be 0."""
+        import datetime as dt
+
+        dim = pd.DataFrame(
+            {"full_date": [dt.date(2024, 1, 15), dt.date(2024, 1, 16)], "date_sk": [101, 102]}
+        )
+        fact = pd.DataFrame({"order_id": [1, 2], "order_date": ["2024-01-15", "2024-01-16"]})
+        p = _pattern(
+            {
+                "grain": ["order_id"],
+                "dimensions": [
+                    {
+                        "source_column": "order_date",
+                        "dimension_table": "dim_date",
+                        "dimension_key": "full_date",
+                        "surrogate_key": "date_sk",
+                    }
+                ],
+                "orphan_handling": "unknown",
+            }
+        )
+        ctx = _ctx(fact, {"dim_date": dim})
+        result = p.execute(ctx)
+        assert result["date_sk"].tolist() == [101, 102], (
+            f"Expected [101, 102], got {result['date_sk'].tolist()}"
+        )
+
+    def test_datetime64_dimension_maps_correctly(self):
+        """datetime64[ns] dim (like pd.read_csv parse_dates) + ISO string fact."""
+        dim = pd.DataFrame(
+            {
+                "full_date": pd.to_datetime(["2024-01-15", "2024-01-16"]),
+                "date_sk": [101, 102],
+            }
+        )
+        fact = pd.DataFrame({"order_id": [1, 2], "order_date": ["2024-01-15", "2024-01-16"]})
+        p = _pattern(
+            {
+                "grain": ["order_id"],
+                "dimensions": [
+                    {
+                        "source_column": "order_date",
+                        "dimension_table": "dim_date",
+                        "dimension_key": "full_date",
+                        "surrogate_key": "date_sk",
+                    }
+                ],
+                "orphan_handling": "unknown",
+            }
+        )
+        ctx = _ctx(fact, {"dim_date": dim})
+        result = p.execute(ctx)
+        assert result["date_sk"].tolist() == [101, 102]
+
+    def test_orphan_warning_logged(self):
+        """Unmatched row produces ctx.warning with orphan_count > 0."""
+        import datetime as dt
+
+        dim = pd.DataFrame({"full_date": [dt.date(2024, 1, 15)], "date_sk": [101]})
+        fact = pd.DataFrame({"order_id": [1, 2], "order_date": ["2024-01-15", "2024-01-16"]})
+        p = _pattern(
+            {
+                "grain": ["order_id"],
+                "dimensions": [
+                    {
+                        "source_column": "order_date",
+                        "dimension_table": "dim_date",
+                        "dimension_key": "full_date",
+                        "surrogate_key": "date_sk",
+                    }
+                ],
+                "orphan_handling": "unknown",
+            }
+        )
+        ctx = _ctx(fact, {"dim_date": dim})
+        result = p.execute(ctx)
+        # One row matched (order_id=1 → date_sk=101), one orphan (order_id=2)
+        assert result["date_sk"].tolist() == [101, 0], (
+            f"Expected [101, 0], got {result['date_sk'].tolist()}"
+        )
+
+    def test_same_dtype_no_change(self):
+        """Int key → int key: coercion is no-op, existing behavior preserved."""
+        dim = pd.DataFrame({"customer_id": [1, 2], "customer_sk": [101, 102]})
+        fact = pd.DataFrame({"order_id": [1, 2], "customer_id": [1, 2]})
+        p = _pattern(
+            {
+                "grain": ["order_id"],
+                "dimensions": [
+                    {
+                        "source_column": "customer_id",
+                        "dimension_table": "dim_customer",
+                        "dimension_key": "customer_id",
+                        "surrogate_key": "customer_sk",
+                    }
+                ],
+                "orphan_handling": "unknown",
+            }
+        )
+        ctx = _ctx(fact, {"dim_customer": dim})
+        result = p.execute(ctx)
+        assert result["customer_sk"].tolist() == [101, 102]

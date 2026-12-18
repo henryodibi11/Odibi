@@ -518,6 +518,32 @@ class FactPattern(Pattern):
 
         return result, orphan_count, quarantined_df
 
+    @staticmethod
+    def _coerce_join_keys(df, col_name):
+        """Coerce a join key column to ISO date string if it is date-like.
+
+        Returns the DataFrame with the column coerced in-place.
+        Non-date columns are left unchanged so integer/float keys are unaffected.
+        When a column mixes non-date values with integers (mixed-integer), pd.to_datetime
+        can destroy it (all NaT → 'NaT' strings). Guard: if >50% become NaT, fall back
+        to .astype(str) so we do not silently destroy the join key.
+        """
+        import pandas as pd
+        from pandas.api.types import is_datetime64_any_dtype, infer_dtype
+
+        col = df[col_name]
+        if is_datetime64_any_dtype(col) or (
+            col.dtype == object and infer_dtype(col) in ("date", "datetime")
+        ):
+            coerced = pd.to_datetime(col, errors="coerce")
+            na_share = coerced.isna().mean()
+            if na_share > 0.5:
+                # mixed-integer or other non-date column misdetected – fall back
+                df[col_name] = col.astype(str)
+            else:
+                df[col_name] = coerced.dt.strftime("%Y-%m-%d")
+        return df
+
     def _join_dimension_pandas(
         self,
         fact_df,
@@ -537,6 +563,9 @@ class FactPattern(Pattern):
         if dim_key == sk_col:
             dim_subset = dim_df[[sk_col]].copy()
             dim_subset.columns = [f"_dim_{sk_col}"]
+            # Coerce join key types so pd.merge can match different dtypes (#379)
+            fact_df = FactPattern._coerce_join_keys(fact_df, source_col)
+            dim_subset = FactPattern._coerce_join_keys(dim_subset, f"_dim_{sk_col}")
             merged = pd.merge(
                 fact_df,
                 dim_subset,
@@ -550,6 +579,9 @@ class FactPattern(Pattern):
         else:
             dim_subset = dim_df[[dim_key, sk_col]].copy()
             dim_subset = dim_subset.rename(columns={dim_key: f"_dim_{dim_key}"})
+            # Coerce join key types so pd.merge can match different dtypes (#379)
+            fact_df = FactPattern._coerce_join_keys(fact_df, source_col)
+            dim_subset = FactPattern._coerce_join_keys(dim_subset, f"_dim_{dim_key}")
             merged = pd.merge(
                 fact_df,
                 dim_subset,
@@ -560,6 +592,16 @@ class FactPattern(Pattern):
 
         orphan_mask = merged[sk_col].isna()
         orphan_count = orphan_mask.sum()
+        if orphan_count > 0:
+            total = len(fact_df)
+            ctx = get_logging_context()
+            ctx.warning(
+                f"{orphan_count}/{total} rows unmatched for {dim_table}.{source_col}",
+                orphan_count=int(orphan_count),
+                orphan_share=orphan_count / total if total > 0 else 0.0,
+                dimension_table=dim_table,
+                source_column=source_col,
+            )
         quarantined_df = None
 
         if orphan_handling == "reject" and orphan_count > 0:
