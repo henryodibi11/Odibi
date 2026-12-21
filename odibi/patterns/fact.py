@@ -519,18 +519,17 @@ class FactPattern(Pattern):
         return result, orphan_count, quarantined_df
 
     @staticmethod
-    def _coerce_join_keys(df, col_name):
-        """Coerce a join key column to a string representation safe for pd.merge.
+    def _coerce_join_keys(df, col_name, date_only=False):
+        """Return (df, temp_col_name) with a temporary _join_* column for merging.
 
-        Returns the DataFrame with the column coerced in-place.
-        Non-date columns are left unchanged so integer/float keys are unaffected.
+        The source column is never mutated.  A new ``_join_<col_name>`` column
+        is created with the coerced string representation, and its name is
+        returned.  Non-date columns are coerced via .astype(str).
 
-        Date-like columns are converted to strings.  datetime64 columns and
-        datetime.date objects are coerced to ISO-formatted strings; when every
-        non-null value on a side is at midnight we drop the time component so
-        that date-only dimension keys still match, but when any value carries a
-        nonzero time we keep the full timestamp so distinct events on the same
-        date do not collapse into a single false match (#379, finding F1).
+        Date-like columns are converted to ISO-formatted strings.  When
+        *date_only* is True (the dimension side decided every key is at
+        midnight), both sides are formatted as dates (YYYY-MM-DD); otherwise
+        the full timestamp is preserved (#379 finding F1).
 
         When a column mixes non-date values with integers (mixed-integer),
         pd.to_datetime can destroy it (all NaT → 'NaT' strings).  Guard: if
@@ -540,6 +539,7 @@ class FactPattern(Pattern):
         from pandas.api.types import is_datetime64_any_dtype, infer_dtype
 
         col = df[col_name]
+        temp_col = f"_join_{col_name}"
         if is_datetime64_any_dtype(col) or (
             col.dtype == object and infer_dtype(col) in ("date", "datetime")
         ):
@@ -547,19 +547,15 @@ class FactPattern(Pattern):
             na_share = coerced.isna().mean()
             if na_share > 0.5:
                 # mixed-integer or other non-date column misdetected – fall back
-                df[col_name] = col.astype(str)
+                df[temp_col] = col.astype(str)
+            elif date_only:
+                df[temp_col] = coerced.dt.strftime("%Y-%m-%d")
             else:
-                # Only drop the time component when every non-null value is at
-                # midnight; otherwise preserve the full timestamp (#379 F1).
-                not_null = coerced.dropna()
-                if (
-                    len(not_null) > 0
-                    and (not_null.dt.time != pd.Timestamp("00:00:00").time()).any()
-                ):
-                    df[col_name] = coerced.dt.strftime("%Y-%m-%d %H:%M:%S")
-                else:
-                    df[col_name] = coerced.dt.strftime("%Y-%m-%d")
-        return df
+                df[temp_col] = coerced.dt.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            # Non-date column: coerce to str for safe left-on/right-on merge
+            df[temp_col] = col.astype(str)
+        return df, temp_col
 
     def _join_dimension_pandas(
         self,
@@ -574,20 +570,50 @@ class FactPattern(Pattern):
     ):
         import pandas as pd
 
+        # Determine whether the dimension side has only midnight datetimes.
+        # When it does, both sides are coerced to date-only (YYYY-MM-DD) so
+        # that fact timestamps with nonzero times still match (#397 fix 2).
+        dim_side_col = dim_df[dim_key]
+        dim_date_only = False
+        try:
+            if pd.api.types.is_datetime64_any_dtype(dim_side_col) or (
+                dim_side_col.dtype == object
+                and pd.api.types.infer_dtype(dim_side_col) in ("date", "datetime")
+            ):
+                dim_coerced = pd.to_datetime(dim_side_col, errors="coerce")
+                dim_not_null = dim_coerced.dropna()
+                if (
+                    len(dim_not_null) > 0
+                    and (dim_not_null.dt.time != pd.Timestamp("00:00:00").time()).any()
+                ):
+                    dim_date_only = False  # explicit: has nonzero times
+                else:
+                    dim_date_only = True  # all midnight → date-only comparison
+        except Exception:
+            dim_date_only = False
+
+        temp_cols_to_drop = set()
+
         # When dim_key == sk_col (e.g., date_sk → date_sk), selecting both
         # yields one column; the rename then removes the sk_col name, breaking
         # downstream references.  Handle as a single-column select.  (P-009 Bug 3)
         if dim_key == sk_col:
             dim_subset = dim_df[[sk_col]].copy()
             dim_subset.columns = [f"_dim_{sk_col}"]
-            # Coerce join key types so pd.merge can match different dtypes (#379)
-            fact_df = FactPattern._coerce_join_keys(fact_df, source_col)
-            dim_subset = FactPattern._coerce_join_keys(dim_subset, f"_dim_{sk_col}")
+            # Coerce join keys without mutating source columns (#397 fix 1)
+            fact_df, fact_temp = FactPattern._coerce_join_keys(
+                fact_df, source_col, date_only=dim_date_only
+            )
+            temp_cols_to_drop.add(fact_temp)
+            dim_subset, dim_temp = FactPattern._coerce_join_keys(
+                dim_subset, f"_dim_{sk_col}", date_only=dim_date_only
+            )
+            temp_cols_to_drop.add(dim_temp)
             merged = pd.merge(
                 fact_df,
                 dim_subset,
-                left_on=source_col,
-                right_on=f"_dim_{sk_col}",
+                left_on=fact_temp,
+                right_on=dim_temp,
                 how="left",
             )
             # _dim_{sk_col} IS the SK value; copy to sk_col and drop the alias
@@ -596,16 +622,27 @@ class FactPattern(Pattern):
         else:
             dim_subset = dim_df[[dim_key, sk_col]].copy()
             dim_subset = dim_subset.rename(columns={dim_key: f"_dim_{dim_key}"})
-            # Coerce join key types so pd.merge can match different dtypes (#379)
-            fact_df = FactPattern._coerce_join_keys(fact_df, source_col)
-            dim_subset = FactPattern._coerce_join_keys(dim_subset, f"_dim_{dim_key}")
+            # Coerce join keys without mutating source columns (#397 fix 1)
+            fact_df, fact_temp = FactPattern._coerce_join_keys(
+                fact_df, source_col, date_only=dim_date_only
+            )
+            temp_cols_to_drop.add(fact_temp)
+            dim_subset, dim_temp = FactPattern._coerce_join_keys(
+                dim_subset, f"_dim_{dim_key}", date_only=dim_date_only
+            )
+            temp_cols_to_drop.add(dim_temp)
             merged = pd.merge(
                 fact_df,
                 dim_subset,
-                left_on=source_col,
-                right_on=f"_dim_{dim_key}",
+                left_on=fact_temp,
+                right_on=dim_temp,
                 how="left",
             )
+
+        # Drop temporary join-key columns so output is clean
+        for tc in temp_cols_to_drop:
+            if tc in merged.columns:
+                merged = merged.drop(columns=[tc])
 
         orphan_mask = merged[sk_col].isna()
         orphan_count = orphan_mask.sum()

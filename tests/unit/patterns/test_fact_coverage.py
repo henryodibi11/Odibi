@@ -897,3 +897,82 @@ class TestDateForeignKeyCoercion:
         assert result["date_sk"].tolist() == [102], (
             f"Expected [102] (16:00 row), got {result['date_sk'].tolist()}"
         )
+
+    def test_source_column_preserves_datetime64_dtype(self):
+        """After the lookup, the fact's source column must retain its original dtype.
+
+        _coerce_join_keys must create temporary join-key columns instead of
+        mutating the fact's source column in place (#397 fix 1).
+        """
+        dim = pd.DataFrame(
+            {
+                "full_date": pd.to_datetime(["2024-01-15", "2024-01-16"]),
+                "date_sk": [101, 102],
+            }
+        )
+        fact = pd.DataFrame(
+            {
+                "order_id": [1, 2],
+                "order_date": pd.to_datetime(["2024-01-15", "2024-01-16"]),
+            }
+        )
+        p = _pattern(
+            {
+                "grain": ["order_id"],
+                "dimensions": [
+                    {
+                        "source_column": "order_date",
+                        "dimension_table": "dim_date",
+                        "dimension_key": "full_date",
+                        "surrogate_key": "date_sk",
+                    }
+                ],
+                "orphan_handling": "unknown",
+            }
+        )
+        ctx = _ctx(fact, {"dim_date": dim})
+        result = p.execute(ctx)
+        assert result["date_sk"].tolist() == [101, 102]
+        # The critical assertion: source column dtype must be preserved
+        assert pd.api.types.is_datetime64_any_dtype(result["order_date"]), (
+            f"Expected datetime64, got {result['order_date'].dtype}"
+        )
+
+    def test_fact_timestamps_with_time_match_date_only_dimension(self):
+        """Fact rows with times (08:30) match a date-only (midnight) dimension.
+
+        When the dimension contains only midnight datetimes, both sides are
+        compared as dates (YYYY-MM-DD) so a fact timestamp of 2024-01-15 08:30
+        correctly matches the dimension row for 2024-01-15 (#397 fix 2).
+        """
+        dim = pd.DataFrame(
+            {
+                "full_date": pd.to_datetime(["2024-01-15", "2024-01-16"]),  # midnight only
+                "date_sk": [101, 102],
+            }
+        )
+        fact = pd.DataFrame(
+            {
+                "order_id": [1, 2],
+                "order_date": pd.to_datetime(["2024-01-15 08:30:00", "2024-01-16 14:45:00"]),
+            }
+        )
+        p = _pattern(
+            {
+                "grain": ["order_id"],
+                "dimensions": [
+                    {
+                        "source_column": "order_date",
+                        "dimension_table": "dim_date",
+                        "dimension_key": "full_date",
+                        "surrogate_key": "date_sk",
+                    }
+                ],
+                "orphan_handling": "unknown",
+            }
+        )
+        ctx = _ctx(fact, {"dim_date": dim})
+        result = p.execute(ctx)
+        assert result["date_sk"].tolist() == [101, 102], (
+            f"Expected [101, 102], got {result['date_sk'].tolist()}"
+        )
