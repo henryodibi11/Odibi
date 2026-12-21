@@ -858,3 +858,42 @@ class TestDateForeignKeyCoercion:
         ctx = _ctx(fact, {"dim_customer": dim})
         result = p.execute(ctx)
         assert result["customer_sk"].tolist() == [101, 102]
+
+    def test_datetime64_with_time_components_preserves_time(self):
+        """datetime64 with nonzero times: distinct times on same date stay distinct.
+
+        Two dimension rows on the same calendar date at 08:00 (SK=101) and
+        16:00 (SK=102), and a fact row at 16:00 must get the 16:00 SK, not the
+        08:00 SK (#379 finding F1 — regression guard against time truncation).
+        """
+        dim = pd.DataFrame(
+            {
+                "full_date": pd.to_datetime(["2024-01-15 08:00:00", "2024-01-15 16:00:00"]),
+                "date_sk": [101, 102],
+            }
+        )
+        fact = pd.DataFrame(
+            {
+                "order_id": [1],
+                "order_date": pd.to_datetime(["2024-01-15 16:00:00"]),
+            }
+        )
+        p = _pattern(
+            {
+                "grain": ["order_id"],
+                "dimensions": [
+                    {
+                        "source_column": "order_date",
+                        "dimension_table": "dim_date",
+                        "dimension_key": "full_date",
+                        "surrogate_key": "date_sk",
+                    }
+                ],
+                "orphan_handling": "unknown",
+            }
+        )
+        ctx = _ctx(fact, {"dim_date": dim})
+        result = p.execute(ctx)
+        assert result["date_sk"].tolist() == [102], (
+            f"Expected [102] (16:00 row), got {result['date_sk'].tolist()}"
+        )

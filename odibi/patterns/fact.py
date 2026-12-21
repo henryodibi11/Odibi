@@ -520,13 +520,21 @@ class FactPattern(Pattern):
 
     @staticmethod
     def _coerce_join_keys(df, col_name):
-        """Coerce a join key column to ISO date string if it is date-like.
+        """Coerce a join key column to a string representation safe for pd.merge.
 
         Returns the DataFrame with the column coerced in-place.
         Non-date columns are left unchanged so integer/float keys are unaffected.
-        When a column mixes non-date values with integers (mixed-integer), pd.to_datetime
-        can destroy it (all NaT → 'NaT' strings). Guard: if >50% become NaT, fall back
-        to .astype(str) so we do not silently destroy the join key.
+
+        Date-like columns are converted to strings.  datetime64 columns and
+        datetime.date objects are coerced to ISO-formatted strings; when every
+        non-null value on a side is at midnight we drop the time component so
+        that date-only dimension keys still match, but when any value carries a
+        nonzero time we keep the full timestamp so distinct events on the same
+        date do not collapse into a single false match (#379, finding F1).
+
+        When a column mixes non-date values with integers (mixed-integer),
+        pd.to_datetime can destroy it (all NaT → 'NaT' strings).  Guard: if
+        >50% become NaT, fall back to .astype(str) instead.
         """
         import pandas as pd
         from pandas.api.types import is_datetime64_any_dtype, infer_dtype
@@ -541,7 +549,16 @@ class FactPattern(Pattern):
                 # mixed-integer or other non-date column misdetected – fall back
                 df[col_name] = col.astype(str)
             else:
-                df[col_name] = coerced.dt.strftime("%Y-%m-%d")
+                # Only drop the time component when every non-null value is at
+                # midnight; otherwise preserve the full timestamp (#379 F1).
+                not_null = coerced.dropna()
+                if (
+                    len(not_null) > 0
+                    and (not_null.dt.time != pd.Timestamp("00:00:00").time()).any()
+                ):
+                    df[col_name] = coerced.dt.strftime("%Y-%m-%d %H:%M:%S")
+                else:
+                    df[col_name] = coerced.dt.strftime("%Y-%m-%d")
         return df
 
     def _join_dimension_pandas(
