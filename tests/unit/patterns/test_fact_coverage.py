@@ -976,3 +976,38 @@ class TestDateForeignKeyCoercion:
         assert result["date_sk"].tolist() == [101, 102], (
             f"Expected [101, 102], got {result['date_sk'].tolist()}"
         )
+
+    def test_float64_to_int_maps_correctly(self):
+        """Float64 fact key against int dimension: SK should match, not be orphan.
+
+        *af8112e6 regressed this*: .astype(str) turned float 101.0 into
+        '101.0' and int 101 into '101', breaking pd.merge and turning every
+        row into an orphan.  Non-date keys must merge on original columns
+        so pd.merge's own type coercion handles float→int naturally.
+        """
+        dim = pd.DataFrame({"customer_id": [101, 102], "customer_sk": [201, 202]})
+        fact = pd.DataFrame(
+            {
+                "order_id": [1, 2, 3],
+                "customer_id": [101.0, 102.0, None],
+            }
+        )
+        p = _pattern(
+            {
+                "grain": ["order_id"],
+                "dimensions": [
+                    {
+                        "source_column": "customer_id",
+                        "dimension_table": "dim_customer",
+                        "dimension_key": "customer_id",
+                        "surrogate_key": "customer_sk",
+                    }
+                ],
+                "orphan_handling": "unknown",
+            }
+        )
+        ctx = _ctx(fact, {"dim_customer": dim})
+        result = p.execute(ctx)
+        assert result["customer_sk"].tolist() == [201, 202, 0], (
+            f"Expected [201, 202, 0], got {result['customer_sk'].tolist()}"
+        )

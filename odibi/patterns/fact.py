@@ -520,11 +520,13 @@ class FactPattern(Pattern):
 
     @staticmethod
     def _coerce_join_keys(df, col_name, date_only=False):
-        """Return (df, temp_col_name) with a temporary _join_* column for merging.
+        """Return (df, temp_col_name) when coercion is needed, or (df, None).
 
-        The source column is never mutated.  A new ``_join_<col_name>`` column
-        is created with the coerced string representation, and its name is
-        returned.  Non-date columns are coerced via .astype(str).
+        A new ``_join_<col_name>`` column is created ONLY for date-like
+        columns that need coercion.  Non-date columns return (df, None) so
+        the caller merges on the original column via pd.merge's own type
+        coercion, which handles float→int, int→float, and other numeric
+        promotions correctly.
 
         Date-like columns are converted to ISO-formatted strings.  When
         *date_only* is True (the dimension side decided every key is at
@@ -539,10 +541,10 @@ class FactPattern(Pattern):
         from pandas.api.types import is_datetime64_any_dtype, infer_dtype
 
         col = df[col_name]
-        temp_col = f"_join_{col_name}"
         if is_datetime64_any_dtype(col) or (
             col.dtype == object and infer_dtype(col) in ("date", "datetime")
         ):
+            temp_col = f"_join_{col_name}"
             coerced = pd.to_datetime(col, errors="coerce")
             na_share = coerced.isna().mean()
             if na_share > 0.5:
@@ -552,10 +554,9 @@ class FactPattern(Pattern):
                 df[temp_col] = coerced.dt.strftime("%Y-%m-%d")
             else:
                 df[temp_col] = coerced.dt.strftime("%Y-%m-%d %H:%M:%S")
-        else:
-            # Non-date column: coerce to str for safe left-on/right-on merge
-            df[temp_col] = col.astype(str)
-        return df, temp_col
+            return df, temp_col
+        # Non-date column: no coercion needed; pd.merge handles type promotion
+        return df, None
 
     def _join_dimension_pandas(
         self,
@@ -593,6 +594,8 @@ class FactPattern(Pattern):
             dim_date_only = False
 
         temp_cols_to_drop = set()
+        fact_df = fact_df.copy()
+        dim_df = dim_df.copy()
 
         # When dim_key == sk_col (e.g., date_sk → date_sk), selecting both
         # yields one column; the rename then removes the sk_col name, breaking
@@ -604,16 +607,20 @@ class FactPattern(Pattern):
             fact_df, fact_temp = FactPattern._coerce_join_keys(
                 fact_df, source_col, date_only=dim_date_only
             )
-            temp_cols_to_drop.add(fact_temp)
             dim_subset, dim_temp = FactPattern._coerce_join_keys(
                 dim_subset, f"_dim_{sk_col}", date_only=dim_date_only
             )
-            temp_cols_to_drop.add(dim_temp)
+            if fact_temp is not None:
+                temp_cols_to_drop.add(fact_temp)
+            if dim_temp is not None:
+                temp_cols_to_drop.add(dim_temp)
+            left_on = fact_temp if fact_temp is not None else source_col
+            right_on = dim_temp if dim_temp is not None else f"_dim_{sk_col}"
             merged = pd.merge(
                 fact_df,
                 dim_subset,
-                left_on=fact_temp,
-                right_on=dim_temp,
+                left_on=left_on,
+                right_on=right_on,
                 how="left",
             )
             # _dim_{sk_col} IS the SK value; copy to sk_col and drop the alias
@@ -626,16 +633,20 @@ class FactPattern(Pattern):
             fact_df, fact_temp = FactPattern._coerce_join_keys(
                 fact_df, source_col, date_only=dim_date_only
             )
-            temp_cols_to_drop.add(fact_temp)
             dim_subset, dim_temp = FactPattern._coerce_join_keys(
                 dim_subset, f"_dim_{dim_key}", date_only=dim_date_only
             )
-            temp_cols_to_drop.add(dim_temp)
+            if fact_temp is not None:
+                temp_cols_to_drop.add(fact_temp)
+            if dim_temp is not None:
+                temp_cols_to_drop.add(dim_temp)
+            left_on = fact_temp if fact_temp is not None else source_col
+            right_on = dim_temp if dim_temp is not None else f"_dim_{dim_key}"
             merged = pd.merge(
                 fact_df,
                 dim_subset,
-                left_on=fact_temp,
-                right_on=dim_temp,
+                left_on=left_on,
+                right_on=right_on,
                 how="left",
             )
 
