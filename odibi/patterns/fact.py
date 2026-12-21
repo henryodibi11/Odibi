@@ -518,6 +518,46 @@ class FactPattern(Pattern):
 
         return result, orphan_count, quarantined_df
 
+    @staticmethod
+    def _coerce_join_keys(df, col_name, date_only=False):
+        """Return (df, temp_col_name) when coercion is needed, or (df, None).
+
+        A new ``_join_<col_name>`` column is created ONLY for date-like
+        columns that need coercion.  Non-date columns return (df, None) so
+        the caller merges on the original column via pd.merge's own type
+        coercion, which handles float→int, int→float, and other numeric
+        promotions correctly.
+
+        Date-like columns are converted to ISO-formatted strings.  When
+        *date_only* is True (the dimension side decided every key is at
+        midnight), both sides are formatted as dates (YYYY-MM-DD); otherwise
+        the full timestamp is preserved (#379 finding F1).
+
+        When a column mixes non-date values with integers (mixed-integer),
+        pd.to_datetime can destroy it (all NaT → 'NaT' strings).  Guard: if
+        >50% become NaT, fall back to .astype(str) instead.
+        """
+        import pandas as pd
+        from pandas.api.types import is_datetime64_any_dtype, infer_dtype
+
+        col = df[col_name]
+        if is_datetime64_any_dtype(col) or (
+            col.dtype == object and infer_dtype(col) in ("date", "datetime")
+        ):
+            temp_col = f"_join_{col_name}"
+            coerced = pd.to_datetime(col, errors="coerce")
+            na_share = coerced.isna().mean()
+            if na_share > 0.5:
+                # mixed-integer or other non-date column misdetected – fall back
+                df[temp_col] = col.astype(str)
+            elif date_only:
+                df[temp_col] = coerced.dt.strftime("%Y-%m-%d")
+            else:
+                df[temp_col] = coerced.dt.strftime("%Y-%m-%d %H:%M:%S")
+            return df, temp_col
+        # Non-date column: no coercion needed; pd.merge handles type promotion
+        return df, None
+
     def _join_dimension_pandas(
         self,
         fact_df,
@@ -531,17 +571,56 @@ class FactPattern(Pattern):
     ):
         import pandas as pd
 
+        # Determine whether the dimension side has only midnight datetimes.
+        # When it does, both sides are coerced to date-only (YYYY-MM-DD) so
+        # that fact timestamps with nonzero times still match (#397 fix 2).
+        dim_side_col = dim_df[dim_key]
+        dim_date_only = False
+        try:
+            if pd.api.types.is_datetime64_any_dtype(dim_side_col) or (
+                dim_side_col.dtype == object
+                and pd.api.types.infer_dtype(dim_side_col) in ("date", "datetime")
+            ):
+                dim_coerced = pd.to_datetime(dim_side_col, errors="coerce")
+                dim_not_null = dim_coerced.dropna()
+                if (
+                    len(dim_not_null) > 0
+                    and (dim_not_null.dt.time != pd.Timestamp("00:00:00").time()).any()
+                ):
+                    dim_date_only = False  # explicit: has nonzero times
+                else:
+                    dim_date_only = True  # all midnight → date-only comparison
+        except Exception:
+            dim_date_only = False
+
+        temp_cols_to_drop = set()
+        fact_df = fact_df.copy()
+        dim_df = dim_df.copy()
+
         # When dim_key == sk_col (e.g., date_sk → date_sk), selecting both
         # yields one column; the rename then removes the sk_col name, breaking
         # downstream references.  Handle as a single-column select.  (P-009 Bug 3)
         if dim_key == sk_col:
             dim_subset = dim_df[[sk_col]].copy()
             dim_subset.columns = [f"_dim_{sk_col}"]
+            # Coerce join keys without mutating source columns (#397 fix 1)
+            fact_df, fact_temp = FactPattern._coerce_join_keys(
+                fact_df, source_col, date_only=dim_date_only
+            )
+            dim_subset, dim_temp = FactPattern._coerce_join_keys(
+                dim_subset, f"_dim_{sk_col}", date_only=dim_date_only
+            )
+            if fact_temp is not None:
+                temp_cols_to_drop.add(fact_temp)
+            if dim_temp is not None:
+                temp_cols_to_drop.add(dim_temp)
+            left_on = fact_temp if fact_temp is not None else source_col
+            right_on = dim_temp if dim_temp is not None else f"_dim_{sk_col}"
             merged = pd.merge(
                 fact_df,
                 dim_subset,
-                left_on=source_col,
-                right_on=f"_dim_{sk_col}",
+                left_on=left_on,
+                right_on=right_on,
                 how="left",
             )
             # _dim_{sk_col} IS the SK value; copy to sk_col and drop the alias
@@ -550,16 +629,44 @@ class FactPattern(Pattern):
         else:
             dim_subset = dim_df[[dim_key, sk_col]].copy()
             dim_subset = dim_subset.rename(columns={dim_key: f"_dim_{dim_key}"})
+            # Coerce join keys without mutating source columns (#397 fix 1)
+            fact_df, fact_temp = FactPattern._coerce_join_keys(
+                fact_df, source_col, date_only=dim_date_only
+            )
+            dim_subset, dim_temp = FactPattern._coerce_join_keys(
+                dim_subset, f"_dim_{dim_key}", date_only=dim_date_only
+            )
+            if fact_temp is not None:
+                temp_cols_to_drop.add(fact_temp)
+            if dim_temp is not None:
+                temp_cols_to_drop.add(dim_temp)
+            left_on = fact_temp if fact_temp is not None else source_col
+            right_on = dim_temp if dim_temp is not None else f"_dim_{dim_key}"
             merged = pd.merge(
                 fact_df,
                 dim_subset,
-                left_on=source_col,
-                right_on=f"_dim_{dim_key}",
+                left_on=left_on,
+                right_on=right_on,
                 how="left",
             )
 
+        # Drop temporary join-key columns so output is clean
+        for tc in temp_cols_to_drop:
+            if tc in merged.columns:
+                merged = merged.drop(columns=[tc])
+
         orphan_mask = merged[sk_col].isna()
         orphan_count = orphan_mask.sum()
+        if orphan_count > 0:
+            total = len(fact_df)
+            ctx = get_logging_context()
+            ctx.warning(
+                f"{orphan_count}/{total} rows unmatched for {dim_table}.{source_col}",
+                orphan_count=int(orphan_count),
+                orphan_share=orphan_count / total if total > 0 else 0.0,
+                dimension_table=dim_table,
+                source_column=source_col,
+            )
         quarantined_df = None
 
         if orphan_handling == "reject" and orphan_count > 0:
