@@ -1,20 +1,15 @@
-"""simulate on Spark runs one entity per task and must match the Pandas result."""
+"""Compare real Spark entity groups with Pandas in a clean Python process."""
+
+import subprocess
+import sys
 
 import pandas as pd
 import pytest
 
-pytest.importorskip("pyspark")
-
-try:
-    from pyspark.sql import SparkSession  # noqa: E402
-except ImportError:  # pragma: no cover - CI runners ship pyspark with unimportable symbols
-    SparkSession = None  # type: ignore[assignment]
-
-from odibi.context import EngineContext, PandasContext  # noqa: E402
-from odibi.enums import EngineType  # noqa: E402
-from odibi.transformers.simulation import simulate  # noqa: E402
-from tests.engine.engine_session_guard import usable_spark_session  # noqa: E402
-from tests.unit.transformers.test_simulate import (  # noqa: E402
+from odibi.context import EngineContext, PandasContext
+from odibi.enums import EngineType
+from odibi.transformers.simulation import simulate
+from tests.unit.transformers.test_simulate import (
     STATEFUL,
     _between,
     _params,
@@ -27,22 +22,15 @@ pytestmark = pytest.mark.extras
 SIMULATED = [c["name"] for c in STATEFUL]
 
 
-@pytest.fixture(scope="module")
-def spark():
-    if SparkSession is None:
-        pytest.skip("pyspark.sql symbols are not importable in this environment")
-    usable_spark_session(SparkSession)
-    try:
-        session = (
-            SparkSession.builder.master("local[2]")
-            .config("spark.sql.session.timeZone", "UTC")
-            .config("spark.sql.shuffle.partitions", "4")
-            .getOrCreate()
-        )
-    except Exception as e:  # pragma: no cover - no JVM
-        pytest.skip(f"Spark could not start in this environment: {e}")
-    yield session
-    session.stop()
+def test_spark_simulation_parity():
+    # Catalog tests replace pyspark.sql in sys.modules during collection. Only a
+    # fresh interpreter guarantees that both the driver and workers use real Spark.
+    pytest.importorskip("pyspark")
+    subprocess.run(
+        [sys.executable, "-m", "tests.unit.transformers.test_simulate_spark"],
+        check=True,
+        timeout=180,
+    )
 
 
 def _spark_run(spark, pdf, state=None, **params):
@@ -59,7 +47,7 @@ def _comparable(df):
     return df[["asset", "inflow", *SIMULATED]].reset_index(drop=True)
 
 
-def test_spark_matches_pandas_including_nulls(spark):
+def _check_spark_matches_pandas_including_nulls(spark):
     full = _series()
     expected = _run(full, seed=9, columns=STATEFUL)
     actual, _ = _spark_run(spark, full, seed=9, columns=STATEFUL)
@@ -68,7 +56,7 @@ def test_spark_matches_pandas_including_nulls(spark):
     pd.testing.assert_frame_equal(_comparable(actual), _comparable(expected), check_dtype=False)
 
 
-def test_spark_batches_match_one_pandas_run(spark):
+def _check_spark_batches_match_one_pandas_run(spark):
     full = _series()
     expected = _run(full, seed=9, columns=STATEFUL)
 
@@ -83,3 +71,19 @@ def test_spark_batches_match_one_pandas_run(spark):
     assert sorted(state["entities"]) == ["A", "B"]
     assert state["entities"]["B"]["rows_done"] == 12
     pd.testing.assert_frame_equal(_comparable(batched), _comparable(expected), check_dtype=False)
+
+
+if __name__ == "__main__":
+    from pyspark.sql import SparkSession
+
+    session = (
+        SparkSession.builder.master("local[2]")
+        .config("spark.sql.session.timeZone", "UTC")
+        .config("spark.sql.shuffle.partitions", "4")
+        .getOrCreate()
+    )
+    try:
+        _check_spark_matches_pandas_including_nulls(session)
+        _check_spark_batches_match_one_pandas_run(session)
+    finally:
+        session.stop()
