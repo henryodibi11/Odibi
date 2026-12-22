@@ -20,7 +20,7 @@ python -m pip install "odibi[spark]"
 
 For remote Spark from a laptop, use [Databricks Connect](#databricks-connect-from-your-laptop) below. Inside Databricks, [reuse the managed runtime](#inside-databricks).
 
-Base Odibi still installs shared dependencies such as Pandas, NumPy, PyArrow, DuckDB and deltalake. Installing into an existing environment can upgrade or downgrade them. Check its constraints before installation; current bounds include `pyarrow>=14,<17`, `pandas>=2,<3`, `duckdb>=0.9,<1.1` and `deltalake>=0.18,<0.30`. A fresh project environment avoids disturbing unrelated applications; it does not guarantee compatibility with every optional package.
+Base Odibi installs shared dependencies including `pyarrow>=14,<19`, `pandas>=2,<3`, `duckdb>=0.9,<1.1` and `deltalake>=0.18,<0.30`. Use a fresh environment to avoid changing unrelated applications. For local Spark, install `odibi[spark]` so pip also checks PySpark's SQL requirements. PySpark 4.2 needs PyArrow 18 and Pandas 2.2 or later for `applyInPandas` within these bounds.
 
 ---
 

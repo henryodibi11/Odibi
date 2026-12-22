@@ -1745,7 +1745,9 @@ class NodeExecutor:
 
         if param_model:
             params_obj = param_model(**params)
+            state_key = self._load_step_state(func_name, params, config.name, engine_ctx)
             result = func(engine_ctx, params_obj, **call_kwargs)
+            self._collect_step_state(state_key, engine_ctx)
         else:
             result = func(engine_ctx, **params, **call_kwargs)
 
@@ -1803,7 +1805,11 @@ class NodeExecutor:
                         else:
                             if step.function:
                                 current_df = self._execute_function_step(
-                                    step.function, step.params, current_df, pii_metadata
+                                    step.function,
+                                    step.params,
+                                    current_df,
+                                    pii_metadata,
+                                    node_name=config.name,
                                 )
                             elif step.operation:
                                 current_df = self._execute_operation_step(
@@ -2016,12 +2022,40 @@ class NodeExecutor:
                 f"Check file permissions and encoding (must be UTF-8)."
             ) from e
 
+    def _load_step_state(
+        self, function_name: str, params: Dict[str, Any], node_name: str, engine_ctx: EngineContext
+    ) -> Optional[str]:
+        """Load saved state for an incremental simulate step; return its state key."""
+        if function_name != "simulate" or not params.get("incremental"):
+            return None
+        key = params.get("state_key") or f"{node_name}_simulate_state"
+        if key in self._pending_state:
+            raise ValueError(
+                f"Node '{node_name}' has more than one incremental simulate step using state "
+                f"key '{key}'. Give each step its own state_key."
+            )
+        self._pending_state[key] = None  # reserve the key for this execution
+        engine_ctx._persisted_dfs = self._persisted_dfs
+        saved = self.state_manager.get_hwm(key) if self.state_manager else None
+        engine_ctx.state = json.loads(saved) if isinstance(saved, str) else saved
+        return key
+
+    def _collect_step_state(self, key: Optional[str], engine_ctx: EngineContext) -> None:
+        """Hold a step's new state until the node's write succeeds."""
+        if key is None:
+            return
+        if "value" in engine_ctx._state_out:
+            self._pending_state[key] = engine_ctx._state_out["value"]
+        else:
+            del self._pending_state[key]
+
     def _execute_function_step(
         self,
         function_name: str,
         params: Dict[str, Any],
         current_df: Optional[Any],
         pii_metadata: Optional[Dict[str, bool]] = None,
+        node_name: str = "",
     ) -> Any:
         """Execute Python function transformation."""
         if current_df is not None:
@@ -2062,7 +2096,9 @@ class NodeExecutor:
             except Exception as e:
                 raise ValueError(f"Invalid parameters for '{function_name}': {e}")
 
+            state_key = self._load_step_state(function_name, params, node_name, engine_ctx)
             result = func(engine_ctx, params_obj, **call_kwargs)
+            self._collect_step_state(state_key, engine_ctx)
         else:
             result = func(engine_ctx, **params, **call_kwargs)
 

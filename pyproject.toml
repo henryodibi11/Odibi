@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "odibi"
-version = "3.19.0"
+version = "3.20.0"
 description = "A declarative data engineering framework - Explicit over implicit, Stories over magic"
 authors = [
     {name = "Henry Odibi", email = "odibiengineering@gmail.com"}
@@ -34,7 +34,7 @@ dependencies = [
     "markdown2>=2.4.0,<3.0.0",
     "Jinja2>=3.1.0,<4.0.0",
     "portalocker>=2.7.0,<3.0.0",
-    "pyarrow>=14.0.0,<17.0.0",
+    "pyarrow>=14.0.0,<19.0.0",
     "fastapi>=0.100.0,<1.0.0",
     "uvicorn>=0.20.0,<1.0.0",
     "deltalake>=0.18.0,<0.30.0",
@@ -61,7 +61,7 @@ telemetry = [
     "opentelemetry-exporter-otlp>=1.20.0",
 ]
 spark = [
-    "pyspark>=3.4.0",
+    "pyspark[sql]>=3.4.0",
     "delta-spark>=2.3.0",
 ]
 pandas = [
@@ -105,13 +105,12 @@ mcp-rag = [
 ]
 
 all = [
-    "pyspark>=3.4.0",
+    "pyspark[sql]>=3.4.0",
     "delta-spark>=2.3.0",
     "duckdb>=0.9.0",
     "pandasql>=0.7.3",
     "deltalake>=0.13.0",
     "fastavro>=1.8.0",
-    "pyarrow>=10.0.0",
     "azure-storage-blob>=12.0.0",
     "azure-identity>=1.14.0",
     "azure-keyvault-secrets>=4.7.0",
@@ -134,9 +133,8 @@ dev = [
     "ruff==0.14.6",
     "mypy>=1.5.0",
     "pre-commit>=3.4.0",
-    "pyspark>=3.4.0",
+    "pyspark[sql]>=3.4.0",
     "delta-spark>=2.3.0",
-    "pyarrow>=10.0.0",
     "azure-identity>=1.14.0",
     "azure-keyvault-secrets>=4.7.0",
     "deltalake>=0.13.0",

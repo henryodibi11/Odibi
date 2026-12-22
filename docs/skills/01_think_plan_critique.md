@@ -37,7 +37,7 @@ Before touching any code, answer these questions explicitly:
 - Search `tests/unit/` for existing test patterns
 
 ### 1.4 What are the constraints?
-- pyarrow dependency: `pyarrow<17.0.0,>=14.0.0`
+- Check PyArrow bounds in `pyproject.toml` and the selected PySpark SQL extra.
 - Engine parity: changes to one engine must be reflected in others
 - No Pydantic in patterns/validation (use plain dicts for config)
 - Pattern functions return DataFrames — they never write directly

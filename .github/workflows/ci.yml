@@ -231,6 +231,13 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'pyproject.toml'
 
+      # The full SQL suite also runs the Spark parity test. Ubuntu 22.04 defaults to Java 11.
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
       # Install with SQL extras
       - name: Install with SQL extras
         run: |

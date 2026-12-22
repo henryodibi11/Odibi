@@ -4612,6 +4612,73 @@ saturation_properties:
 | **prefix** | str | No | - | Prefix for output columns |
 
 ---
+#### `simulate` (SimulateParams) {#simulateparams}
+Simulate columns over the input rows (Pandas, Polars or Spark).
+
+Simulate new columns over existing rows, per entity, in time order.
+
+Each output row keeps its input columns. The simulated columns use the same
+generators as `format: simulation` (range, random_walk, derived with
+prev/ema/delay/pid, scheduled_events, ...), and derived expressions can
+reference input columns by name.
+
+Input timestamps must be evenly spaced at `timestep` within each entity.
+Regularize irregular data upstream (for example with a generated time grid
+and a join) before this step.
+
+With `incremental: true`, each entity continues from the state saved by the
+last successful run (in the system catalog's meta_state), rows already
+simulated are skipped, and simulating in batches gives the same rows as one
+big run. Runs on Pandas, Polars and Spark (grouped by entity).
+
+Scenario: Model a pump from a tank's simulated outflow
+```yaml
+transform:
+  steps:
+    - function: simulate
+      params:
+        entity_column: tank_id
+        timestamp_column: timestamp
+        timestep: 5m
+        seed: 7
+        incremental: true
+        columns:
+          - name: pump_flow_gpm
+            data_type: float
+            generator:
+              type: derived
+              expression: "outflow_gpm * 1.02"
+          - name: pump_discharge_psi
+            data_type: float
+            generator:
+              type: derived
+              expression: "40 + 0.0008 * pump_flow_gpm ** 2"
+          - name: motor_temp_c
+            data_type: float
+            generator:
+              type: random_walk
+              start: 55
+              min: 40
+              max: 90
+              volatility: 0.3
+```
+
+Limits: no chaos and no cross-entity references.
+
+[Back to Catalog](#nodeconfig)
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| **entity_column** | str | Yes | - | Column identifying each entity (asset) |
+| **timestamp_column** | str | Yes | - | Timestamp column of the input rows |
+| **timestep** | str | Yes | - | Expected spacing between rows of an entity, e.g. '3s', '5m', '1h', '1d' |
+| **seed** | int | No | `42` | Random seed for deterministic output |
+| **columns** | List[[ColumnGeneratorConfig](#columngeneratorconfig)] | Yes | - | Columns to simulate |
+| **scheduled_events** | List[[ScheduledEvent](#scheduledevent)] | No | `PydanticUndefined` | Scheduled events applied to simulated columns |
+| **incremental** | bool | No | `False` | Continue each entity from the state saved by the last successful run and skip rows at or before its last simulated timestamp |
+| **state_key** | Optional[str] | No | - | Key for the saved state in meta_state (default '<node>_simulate_state'). Set it when one node has several incremental simulate steps. |
+
+---
 #### `unit_convert` (UnitConvertParams) {#unitconvertparams}
 Convert columns from one unit to another.
 
@@ -4856,7 +4923,7 @@ entities:
 
 ---
 ### `ColumnGeneratorConfig`
-> *Used in: [SimulationConfig](#simulationconfig)*
+> *Used in: [SimulateParams](#simulateparams), [SimulationConfig](#simulationconfig)*
 
 Configuration for a simulated column.
 
@@ -4888,7 +4955,7 @@ Example:
 
 ---
 ### `ScheduledEvent`
-> *Used in: [SimulationConfig](#simulationconfig)*
+> *Used in: [SimulateParams](#simulateparams), [SimulationConfig](#simulationconfig)*
 
 Scheduled event that modifies simulation behavior at specific times or conditions.
 

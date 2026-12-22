@@ -52,6 +52,15 @@ class EngineContext:
         self.engine = engine
         self.pii_metadata = pii_metadata or {}
         self._sql_history: list[str] = []
+        # State saved by this step on the previous successful run (incremental
+        # transforms such as simulate); the node executor loads it.
+        self.state: Any = None
+        self._state_out: Dict[str, Any] = {}
+        self._persisted_dfs: Optional[list[Any]] = None
+
+    def save_state(self, value: Any) -> None:
+        """Record state for this step; the node saves it after a successful write."""
+        self._state_out["value"] = value
 
     @property
     def columns(self) -> list[str]:
@@ -94,6 +103,8 @@ class EngineContext:
         # Actually, simple approach: The user calls context.sql(). That context instance records it.
         # If they chain .sql().sql(), we need the new context to share the history list.
         new_ctx._sql_history = self._sql_history
+        new_ctx.state = self.state
+        new_ctx._state_out = self._state_out
         return new_ctx
 
     def get(self, name: str) -> Any:

@@ -810,8 +810,10 @@ class SimulationEngine:
         return rows
 
     def simulate_input(
-        self, input_by_entity: Dict[str, List[Tuple[datetime, Dict[str, Any]]]]
-    ) -> Dict[str, List[Dict[str, Any]]]:
+        self,
+        input_by_entity: Dict[str, List[Tuple[datetime, Dict[str, Any]]]],
+        progress: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, Dict[str, Any]]]:
         """Simulate columns over existing rows instead of generated timestamps.
 
         Used by the ``simulate`` transformer. Each input row seeds the simulated
@@ -819,20 +821,37 @@ class SimulationEngine:
 
         Args:
             input_by_entity: Per entity, the (timestamp, input row) pairs in time order.
+            progress: Per entity, ``{"rows_done": int, "rng": bit generator state}`` from
+                a previous run, so a batch continues exactly where the last one stopped.
 
         Returns:
-            Per entity, the completed rows (input columns plus simulated columns).
+            Per entity, the completed rows (input columns plus simulated columns), and the
+            per entity progress to pass to the next batch.
         """
+        progress = progress or {}
+        # Entity row counts are unknown here, so sequential columns count per entity
+        # (unique_across_entities offsets by entity_idx * total_rows).
+        self.total_rows = 0
         results: Dict[str, List[Dict[str, Any]]] = {}
+        final: Dict[str, Dict[str, Any]] = {}
         for entity_name, input_rows in input_by_entity.items():
+            prior = progress.get(entity_name, {})
             entity_idx = self.entity_names.index(entity_name)
             entity_hash = hashlib.md5(entity_name.encode()).hexdigest()[:8]
             entity_seed = self.config.scope.seed + int(entity_hash, 16) % (2**31)
             entity_rng = np.random.default_rng(entity_seed)
+            if prior.get("rng"):
+                entity_rng.bit_generator.state = prior["rng"]
+            self.rows_before_hwm = prior.get("rows_done", 0)
             results[entity_name] = self._generate_entity_rows(
                 entity_name, entity_idx, entity_rng, input_rows=input_rows
             )
-        return results
+            final[entity_name] = {
+                "rows_done": self.rows_before_hwm + len(input_rows),
+                "rng": entity_rng.bit_generator.state,
+            }
+        self.rows_before_hwm = 0
+        return results, final
 
     def _generate_entity_rows(
         self,
@@ -951,6 +970,10 @@ class SimulationEngine:
                     entity_state[col_name] = row[col_name]
 
             rows.append(row)
+
+        if input_rows is not None:
+            # simulate transformer: keep the exact walk position for the next batch
+            self.random_walk_state[entity_name] = random_walk_current
 
         return rows
 
@@ -1198,7 +1221,7 @@ class SimulationEngine:
                 continue
 
             # --- Recurring time-based events ---
-            if pe.occurrence_windows:
+            if pe.recurrence_td:
                 for occ_start, occ_end in pe.occurrence_windows:
                     if occ_start <= timestamp <= occ_end:
                         active.append((pe, occ_start, occ_end))
