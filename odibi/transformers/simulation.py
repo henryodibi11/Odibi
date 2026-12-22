@@ -6,16 +6,19 @@ timestamps, so one simulated (or real) dataset can drive another. For example, a
 tank's outflow written by one pipeline can feed a pump model in another.
 """
 
+import json
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 
 from odibi.config import ColumnGeneratorConfig, ScheduledEvent
 from odibi.context import EngineContext
-from odibi.enums import EngineType
 from odibi.utils.logging_context import get_logging_context
+
+_STATE_VERSION = 1
+_SPARK_STATE_COLUMN = "__odibi_simulate_state"
 
 
 class SimulateParams(BaseModel):
@@ -31,6 +34,11 @@ class SimulateParams(BaseModel):
     Regularize irregular data upstream (for example with a generated time grid
     and a join) before this step.
 
+    With `incremental: true`, each entity continues from the state saved by the
+    last successful run (in the system catalog's meta_state), rows already
+    simulated are skipped, and simulating in batches gives the same rows as one
+    big run. Runs on Pandas, Polars and Spark (one entity per Spark task).
+
     Scenario: Model a pump from a tank's simulated outflow
     ```yaml
     transform:
@@ -41,6 +49,7 @@ class SimulateParams(BaseModel):
             timestamp_column: timestamp
             timestep: 5m
             seed: 7
+            incremental: true
             columns:
               - name: pump_flow_gpm
                 data_type: float
@@ -62,9 +71,7 @@ class SimulateParams(BaseModel):
                   volatility: 0.3
     ```
 
-    Limits (v1): Pandas engine only; no chaos and no cross-entity references;
-    stateful functions start fresh on every run (state is not carried across
-    incremental runs).
+    Limits: no chaos and no cross-entity references.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -80,13 +87,23 @@ class SimulateParams(BaseModel):
     scheduled_events: List[ScheduledEvent] = Field(
         default_factory=list, description="Scheduled events applied to simulated columns"
     )
+    incremental: bool = Field(
+        default=False,
+        description=(
+            "Continue each entity from the state saved by the last successful run "
+            "and skip rows at or before its last simulated timestamp"
+        ),
+    )
+    state_key: Optional[str] = Field(
+        default=None,
+        description=(
+            "Key for the saved state in meta_state (default '<node>_simulate_state'). "
+            "Set it when one node has several incremental simulate steps."
+        ),
+    )
 
 
 def _validate_input(df: pd.DataFrame, params: SimulateParams, timestamps: pd.Series) -> None:
-    for col in (params.entity_column, params.timestamp_column):
-        if col not in df.columns:
-            raise ValueError(f"simulate: input has no column '{col}'")
-
     clashes = [c.name for c in params.columns if c.name in df.columns]
     if clashes:
         raise ValueError(
@@ -117,31 +134,41 @@ def _parse_timestep(timestep: str) -> pd.Timedelta:
     return pd.Timedelta(seconds, unit="s")
 
 
-def simulate(context: EngineContext, params: SimulateParams) -> EngineContext:
-    """Simulate columns over the input rows (Pandas only)."""
+def _json_safe(value: Any) -> Any:
+    return json.loads(json.dumps(value, default=str))
+
+
+def _empty_output(df: pd.DataFrame, params: SimulateParams) -> pd.DataFrame:
+    out = df.copy()
+    dtypes = {"int": "Int64", "float": "float64"}
+    for col in params.columns:
+        out[col.name] = pd.Series(dtype=dtypes.get(col.data_type.value, "object"))
+    return out
+
+
+def _simulate_frame(
+    df: pd.DataFrame, params: SimulateParams, prior: Dict[str, Dict[str, Any]]
+) -> Tuple[pd.DataFrame, Dict[str, Dict[str, Any]], int]:
+    """Simulate a Pandas frame.
+
+    Args:
+        df: Input rows for one or more entities.
+        params: Step parameters.
+        prior: Per entity state saved by an earlier run (empty when not incremental).
+
+    Returns:
+        The output rows, the new state of each entity that had rows, and the number of
+        input rows skipped because an earlier run already simulated them.
+    """
     from odibi.config import SimulationConfig
     from odibi.simulation import SimulationEngine
 
-    if context.engine_type != EngineType.PANDAS:
-        raise NotImplementedError(
-            f"simulate supports the Pandas engine only (got {context.engine_type}). "
-            "Run this node with engine: pandas."
-        )
-
-    ctx = get_logging_context()
-    df: pd.DataFrame = context.df
     step = _parse_timestep(params.timestep)
-
-    if params.timestamp_column not in df.columns:
-        raise ValueError(f"simulate: input has no column '{params.timestamp_column}'")
+    for col in (params.entity_column, params.timestamp_column):
+        if col not in df.columns:
+            raise ValueError(f"simulate: input has no column '{col}'")
     timestamps = pd.to_datetime(df[params.timestamp_column], utc=True)
     _validate_input(df, params, timestamps)
-
-    if df.empty:
-        out = df.copy()
-        for col in params.columns:
-            out[col.name] = pd.Series(dtype="object")
-        return context.with_df(out)
 
     entities = df[params.entity_column].astype(str)
     order = pd.DataFrame({"e": entities, "t": timestamps}).sort_values(["e", "t"], kind="stable")
@@ -149,13 +176,33 @@ def simulate(context: EngineContext, params: SimulateParams) -> EngineContext:
     entities = order["e"].reset_index(drop=True)
     timestamps = order["t"].reset_index(drop=True)
 
-    gaps = timestamps.groupby(entities).diff().dropna()
-    bad = gaps[gaps != step]
-    if not bad.empty:
-        first = bad.index[0]
+    # Skip rows an earlier run already simulated.
+    last_saved = pd.to_datetime(entities.map(lambda e: prior.get(e, {}).get("last_ts")), utc=True)
+    keep = ~(timestamps <= last_saved)
+    skipped = int((~keep).sum())
+    df = df[keep].reset_index(drop=True)
+    entities = entities[keep].reset_index(drop=True)
+    timestamps = timestamps[keep].reset_index(drop=True)
+    last_saved = last_saved[keep].reset_index(drop=True)
+
+    if df.empty:
+        return _empty_output(df, params), {}, skipped
+
+    # Every row must be one timestep after the previous row of its entity, and the
+    # first row one timestep after the last row simulated by an earlier run.
+    previous = timestamps.groupby(entities).shift().fillna(last_saved)
+    gaps = timestamps - previous
+    bad = gaps.notna() & (gaps != step)
+    if bad.any():
+        i = bad.idxmax()
+        source = (
+            "the last row simulated in an earlier run"
+            if pd.isna(timestamps.groupby(entities).shift()[i])
+            else "the previous row"
+        )
         raise ValueError(
-            f"simulate: rows of entity '{entities[first]}' are not spaced at {params.timestep} "
-            f"(found a gap of {bad.iloc[0]} before {timestamps[first]}). "
+            f"simulate: rows of entity '{entities[i]}' are not spaced at {params.timestep} "
+            f"(found a gap of {gaps[i]} between {source} and {timestamps[i]}). "
             "Make timestamps consistent upstream, e.g. with a time grid and a join."
         )
 
@@ -172,7 +219,13 @@ def simulate(context: EngineContext, params: SimulateParams) -> EngineContext:
         columns=params.columns,
         scheduled_events=params.scheduled_events,
     )
-    engine = SimulationEngine(config)
+    saved = {e: prior[e] for e in entity_names if e in prior}
+    engine = SimulationEngine(
+        config,
+        random_walk_state={e: s.get("rw", {}) for e, s in saved.items()},
+        scheduled_event_state={e: s.get("se", {}) for e, s in saved.items()},
+        entity_state={e: s.get("entity_state", {}) for e, s in saved.items()},
+    )
     if engine.cross_entity_enabled:
         raise ValueError("simulate: cross-entity references are not supported")
 
@@ -181,8 +234,7 @@ def simulate(context: EngineContext, params: SimulateParams) -> EngineContext:
     for record, entity, ts in zip(records, entities, timestamps):
         input_by_entity[entity].append((ts.to_pydatetime(), record))
 
-    ctx.debug("simulate starting", entities=len(entity_names), rows=len(df))
-    results = engine.simulate_input(input_by_entity)
+    results, progress = engine.simulate_input(input_by_entity, saved)
 
     out = df.copy()
     simulated = [row for name in entity_names for row in results[name]]
@@ -192,4 +244,109 @@ def simulate(context: EngineContext, params: SimulateParams) -> EngineContext:
             values = values.astype("Float64").round().astype("Int64")
         out[col.name] = values
 
+    last_ts = timestamps.groupby(entities).max()
+    entity_state = engine.get_entity_state_final()
+    event_state = engine.get_scheduled_event_final_state()
+    new_state = {
+        e: _json_safe(
+            {
+                "last_ts": last_ts[e].isoformat(),
+                "rows_done": progress[e]["rows_done"],
+                "rng": progress[e]["rng"],
+                "rw": engine.random_walk_state.get(e, {}),
+                "se": event_state.get(e, {}),
+                "entity_state": entity_state.get(e, {}),
+            }
+        )
+        for e in entity_names
+    }
+    return out, new_state, skipped
+
+
+def _simulate_spark(
+    df: Any, params: SimulateParams, prior: Dict[str, Dict[str, Any]]
+) -> Tuple[Any, Dict[str, Dict[str, Any]]]:
+    """Simulate each entity in its own Spark task with the Pandas logic."""
+    from pyspark.sql import functions as F
+    from pyspark.sql import types as T
+
+    spark_types = {"int": T.LongType(), "float": T.DoubleType(), "boolean": T.BooleanType()}
+    schema = T.StructType(
+        list(df.schema.fields)
+        + [
+            T.StructField(c.name, spark_types.get(c.data_type.value, T.StringType()), True)
+            for c in params.columns
+        ]
+        + [T.StructField(_SPARK_STATE_COLUMN, T.StringType(), True)]
+    )
+    float_columns = [c.name for c in params.columns if c.data_type == "float"]
+    entity_column = params.entity_column
+
+    def run(pdf: pd.DataFrame) -> pd.DataFrame:
+        entity = str(pdf[entity_column].iloc[0])
+        out, new, _ = _simulate_frame(
+            pdf, params, {entity: prior[entity]} if entity in prior else {}
+        )
+        for name in float_columns:
+            out[name] = out[name].astype("Float64")  # NaN would not become a Spark null
+        out[_SPARK_STATE_COLUMN] = None
+        if new:
+            out.loc[len(out) - 1, _SPARK_STATE_COLUMN] = json.dumps(new[entity])
+        return out
+
+    result = df.groupBy(entity_column).applyInPandas(run, schema)
+    new_state: Dict[str, Dict[str, Any]] = {}
+    if params.incremental:
+        result = result.cache()
+        rows = (
+            result.where(F.col(_SPARK_STATE_COLUMN).isNotNull())
+            .select(entity_column, _SPARK_STATE_COLUMN)
+            .collect()
+        )
+        new_state = {str(row[0]): json.loads(row[1]) for row in rows}
+    return result.drop(_SPARK_STATE_COLUMN), new_state
+
+
+def _load_prior(saved: Any, params: SimulateParams) -> Dict[str, Dict[str, Any]]:
+    if not params.incremental or not saved:
+        return {}
+    if saved.get("version") != _STATE_VERSION or saved.get("timestep") != params.timestep:
+        raise ValueError(
+            f"simulate: the saved state (timestep {saved.get('timestep')}) does not match this "
+            f"step (timestep {params.timestep}). Use a new state_key to start over."
+        )
+    return saved.get("entities", {})
+
+
+def simulate(context: EngineContext, params: SimulateParams) -> EngineContext:
+    """Simulate columns over the input rows (Pandas, Polars or Spark)."""
+    ctx = get_logging_context()
+    df = context.df
+    prior = _load_prior(context.state, params)
+    library = type(df).__module__.split(".")[0]
+    skipped = None
+
+    if library == "pyspark":
+        out, new_state = _simulate_spark(df, params, prior)
+    elif library == "polars":
+        import polars as pl
+
+        pdf = (df.collect() if isinstance(df, pl.LazyFrame) else df).to_pandas()
+        result, new_state, skipped = _simulate_frame(pdf, params, prior)
+        out = pl.from_pandas(result)
+    elif isinstance(df, pd.DataFrame):
+        out, new_state, skipped = _simulate_frame(df, params, prior)
+    else:
+        raise NotImplementedError(f"simulate: unsupported DataFrame type {type(df).__name__}")
+
+    if skipped:
+        ctx.info("simulate skipped rows simulated in earlier runs", rows=skipped)
+    if params.incremental:
+        context.save_state(
+            {
+                "version": _STATE_VERSION,
+                "timestep": params.timestep,
+                "entities": {**prior, **new_state},
+            }
+        )
     return context.with_df(out)

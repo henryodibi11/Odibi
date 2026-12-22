@@ -4613,7 +4613,7 @@ saturation_properties:
 
 ---
 #### `simulate` (SimulateParams) {#simulateparams}
-Simulate columns over the input rows (Pandas only).
+Simulate columns over the input rows (Pandas, Polars or Spark).
 
 Simulate new columns over existing rows, per entity, in time order.
 
@@ -4626,6 +4626,11 @@ Input timestamps must be evenly spaced at `timestep` within each entity.
 Regularize irregular data upstream (for example with a generated time grid
 and a join) before this step.
 
+With `incremental: true`, each entity continues from the state saved by the
+last successful run (in the system catalog's meta_state), rows already
+simulated are skipped, and simulating in batches gives the same rows as one
+big run. Runs on Pandas, Polars and Spark (one entity per Spark task).
+
 Scenario: Model a pump from a tank's simulated outflow
 ```yaml
 transform:
@@ -4636,6 +4641,7 @@ transform:
         timestamp_column: timestamp
         timestep: 5m
         seed: 7
+        incremental: true
         columns:
           - name: pump_flow_gpm
             data_type: float
@@ -4657,9 +4663,7 @@ transform:
               volatility: 0.3
 ```
 
-Limits (v1): Pandas engine only; no chaos and no cross-entity references;
-stateful functions start fresh on every run (state is not carried across
-incremental runs).
+Limits: no chaos and no cross-entity references.
 
 [Back to Catalog](#nodeconfig)
 
@@ -4671,6 +4675,8 @@ incremental runs).
 | **seed** | int | No | `42` | Random seed for deterministic output |
 | **columns** | List[[ColumnGeneratorConfig](#columngeneratorconfig)] | Yes | - | Columns to simulate |
 | **scheduled_events** | List[[ScheduledEvent](#scheduledevent)] | No | `PydanticUndefined` | Scheduled events applied to simulated columns |
+| **incremental** | bool | No | `False` | Continue each entity from the state saved by the last successful run and skip rows at or before its last simulated timestamp |
+| **state_key** | Optional[str] | No | - | Key for the saved state in meta_state (default '<node>_simulate_state'). Set it when one node has several incremental simulate steps. |
 
 ---
 #### `unit_convert` (UnitConvertParams) {#unitconvertparams}

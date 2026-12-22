@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Incremental `simulate`** (`incremental: true`): each entity continues from the
+  state saved in `meta_state` by the last successful run, rows already simulated are
+  skipped, and batches give exactly the same rows as one run, random columns
+  included. State is saved only after the write succeeds; gaps and a changed
+  `timestep` fail with a clear message. Optional `state_key`.
+- **`simulate` on Polars and Spark.** Polars converts through Pandas; Spark simulates
+  each entity in its own task with `applyInPandas`, matching the Pandas output.
+
+### Changed
+
+- **`sequential` columns in `simulate` count per entity**, so an entity's values no
+  longer depend on which other entities are in the batch.
+
 ## [3.19.0] — 2026-12-22
 
 ### Added
