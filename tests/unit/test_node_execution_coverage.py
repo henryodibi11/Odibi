@@ -1,6 +1,5 @@
 """Tests targeting specific uncovered execution paths in odibi/node.py (non-Spark)."""
 
-import json
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -571,7 +570,8 @@ class TestSimulationStateCapture:
 
         executor._execute_read_phase(config, hwm_state=None)
 
-        state_mgr.set_hwm.assert_any_call("rw_node_rw_state", json.dumps({"col_a": 42.5}))
+        state_mgr.set_hwm.assert_not_called()
+        assert executor._pending_state["rw_node_rw_state"] == {"col_a": 42.5}
 
     def test_simulation_scheduled_event_state_persisted(self):
         state_mgr = MagicMock()
@@ -592,7 +592,8 @@ class TestSimulationStateCapture:
 
         executor._execute_read_phase(config, hwm_state=None)
 
-        state_mgr.set_hwm.assert_any_call("se_node_se_state", json.dumps({"event_x": "pending"}))
+        state_mgr.set_hwm.assert_not_called()
+        assert executor._pending_state["se_node_se_state"] == {"event_x": "pending"}
 
     def test_simulation_no_hwm_when_no_max_timestamp(self):
         executor = _make_executor()
