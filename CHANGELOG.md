@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.19.0] — 2026-12-22
+
 ### Added
 
+- **Quiet pipeline runs** with `odibi run --quiet`: Python and JVM output goes to a
+  private per-run log while warnings and failures still surface. The selected
+  interpreter and exit code are preserved. CLI only. (#396)
 - **`simulate` transformer** runs the simulation engine over existing rows, per
   entity and in time order, so one asset's output can drive the next asset's model
   (for example, a pump simulated from a tank's written outflow). Input columns are
@@ -17,6 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Fact pattern date foreign keys**: dimension lookups now match date and
+  datetime keys stored with different types (ISO strings, `date`, `datetime64`),
+  keep distinct times on the same date apart, and leave non-date keys such as
+  integers on the normal merge. Unmatched rows now log a warning with the orphan
+  count and share. (#379, #397)
+- **MCP documentation search** with several terms now matches pages containing
+  all the terms instead of requiring the exact phrase; exact phrases rank first. (#395)
 - **Incremental simulation state** (random walk, scheduled event and
   prev/ema/delay/pid state) is now saved only after the node's write succeeds.
   A failed or retried attempt no longer advances the state.
