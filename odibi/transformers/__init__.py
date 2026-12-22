@@ -8,6 +8,7 @@ from odibi.transformers import (
     merge_transformer,
     relational,
     scd,
+    simulation,
     sql_core,
     thermodynamics,
     units,
@@ -143,6 +144,9 @@ def register_standard_library():
         "psychrometrics",
         thermodynamics.PsychrometricsParams,
     )
+
+    # Simulation
+    registry.register(simulation.simulate, "simulate", simulation.SimulateParams)
 
     # Units
     registry.register(

@@ -2,6 +2,7 @@
 
 import hashlib
 import inspect
+import json
 import logging
 import re
 import time
@@ -96,6 +97,7 @@ class NodeResult(BaseModel):
     # Execution-only locator: never part of stories, state or model serialization.
     _output_record: Optional[Dict[str, Any]] = PrivateAttr(default=None)
     _hwm_update: Optional[Dict[str, Any]] = PrivateAttr(default=None)
+    _state_updates: Dict[str, Any] = PrivateAttr(default_factory=dict)
 
 
 @contextmanager
@@ -157,6 +159,7 @@ class NodeExecutor:
         self._validation_warnings: List[str] = []
         self._read_row_count: Optional[int] = None  # Cache row count from read phase
         self._table_exists_cache: Dict[str, bool] = {}  # Cache table existence checks
+        self._pending_state: Dict[str, Any] = {}
         self._persisted_dfs: List[Any] = []  # Track persisted Spark DataFrames for cleanup
 
     def _cached_table_exists(
@@ -209,6 +212,7 @@ class NodeExecutor:
         self._validation_warnings = []
         self._read_row_count = None
         self._table_exists_cache = {}  # Reset cache per execution
+        self._pending_state = {}  # Simulation state committed only after a successful write
 
         ctx = create_logging_context(
             node_id=config.name,
@@ -408,6 +412,9 @@ class NodeExecutor:
                 result.metadata = safe_artifact(metadata)
                 result._output_record = metadata.get("_output_record")
                 result._hwm_update = metadata.get("hwm_update")
+                result._state_updates = dict(self._pending_state)
+                if result._state_updates:
+                    result.metadata["hwm_pending"] = True
                 return result
 
             except Exception as e:
@@ -782,11 +789,10 @@ class NodeExecutor:
                     elif hasattr(df, "_simulation_random_walk_state"):
                         rw_final = df._simulation_random_walk_state
 
-                    if rw_final and self.state_manager:
-                        import json
-
-                        rw_state_key = f"{config.name}_rw_state"
-                        self.state_manager.set_hwm(rw_state_key, json.dumps(rw_final))
+                    # Simulation state commits with the HWM after a successful write, so a
+                    # failed attempt never advances the physics past the written data.
+                    if rw_final:
+                        self._pending_state[f"{config.name}_rw_state"] = rw_final
 
                     # Capture scheduled event final state for persistence
                     se_final = None
@@ -795,11 +801,8 @@ class NodeExecutor:
                     elif hasattr(df, "_simulation_scheduled_event_state"):
                         se_final = df._simulation_scheduled_event_state
 
-                    if se_final and self.state_manager:
-                        import json
-
-                        se_state_key = f"{config.name}_se_state"
-                        self.state_manager.set_hwm(se_state_key, json.dumps(se_final))
+                    if se_final:
+                        self._pending_state[f"{config.name}_se_state"] = se_final
 
                     # Capture stateful-function state (prev/ema/pid/delay) for persistence
                     es_final = None
@@ -808,11 +811,8 @@ class NodeExecutor:
                     elif hasattr(df, "_simulation_entity_state"):
                         es_final = df._simulation_entity_state
 
-                    if es_final and self.state_manager:
-                        import json
-
-                        es_state_key = f"{config.name}_entity_state"
-                        self.state_manager.set_hwm(es_state_key, json.dumps(es_final))
+                    if es_final:
+                        self._pending_state[f"{config.name}_entity_state"] = es_final
                 else:
                     df, pending_hwm = self._apply_incremental_filtering(df, config, hwm_state)
                     if pending_hwm:
@@ -4072,15 +4072,25 @@ class Node:
                 if result.success:
                     if result.metadata.get("hwm_pending"):
                         hwm_update = result._hwm_update or result.metadata.get("hwm_update")
+                        updates = [
+                            {"key": key, "value": json.dumps(value)}
+                            for key, value in result._state_updates.items()
+                        ]
                         if hwm_update:
+                            updates.append({"key": hwm_update["key"], "value": hwm_update["value"]})
+                        if updates:
                             hwm_commit_start = time.time()
                             try:
-                                self.state_manager.set_hwm(hwm_update["key"], hwm_update["value"])
+                                if len(updates) == 1:
+                                    self.state_manager.set_hwm(
+                                        updates[0]["key"], updates[0]["value"]
+                                    )
+                                else:
+                                    self.state_manager.set_hwm_batch(updates)
                                 result.metadata["hwm_pending"] = False
                                 ctx.debug(
                                     "HWM state updated",
-                                    hwm_key=hwm_update["key"],
-                                    hwm_value=str(hwm_update["value"]),
+                                    keys=[u["key"] for u in updates],
                                 )
                             except Exception as e:
                                 attempt_duration = time.time() - attempt_start

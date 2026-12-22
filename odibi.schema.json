@@ -2690,6 +2690,29 @@
               "title": "Session Col",
               "type": "string"
             },
+            "entity_column": {
+              "description": "Column identifying each entity (asset)",
+              "title": "Entity Column",
+              "type": "string"
+            },
+            "timestamp_column": {
+              "description": "Timestamp column of the input rows",
+              "title": "Timestamp Column",
+              "type": "string"
+            },
+            "timestep": {
+              "description": "Expected spacing between rows of an entity, e.g. '3s', '5m', '1h', '1d'",
+              "title": "Timestep",
+              "type": "string"
+            },
+            "scheduled_events": {
+              "description": "Scheduled events applied to simulated columns",
+              "items": {
+                "$ref": "#/$defs/ScheduledEvent"
+              },
+              "title": "Scheduled Events",
+              "type": "array"
+            },
             "by": {
               "anyOf": [
                 {
@@ -6584,6 +6607,29 @@
               "title": "Session Col",
               "type": "string"
             },
+            "entity_column": {
+              "description": "Column identifying each entity (asset)",
+              "title": "Entity Column",
+              "type": "string"
+            },
+            "timestamp_column": {
+              "description": "Timestamp column of the input rows",
+              "title": "Timestamp Column",
+              "type": "string"
+            },
+            "timestep": {
+              "description": "Expected spacing between rows of an entity, e.g. '3s', '5m', '1h', '1d'",
+              "title": "Timestep",
+              "type": "string"
+            },
+            "scheduled_events": {
+              "description": "Scheduled events applied to simulated columns",
+              "items": {
+                "$ref": "#/$defs/ScheduledEvent"
+              },
+              "title": "Scheduled Events",
+              "type": "array"
+            },
             "by": {
               "anyOf": [
                 {
@@ -9758,6 +9804,7 @@
         "scd2",
         "select_columns",
         "sessionize",
+        "simulate",
         "sort",
         "split_events_by_period",
         "split_part",
@@ -9769,7 +9816,7 @@
         "validate_and_flag",
         "window_calculation"
       ],
-      "description": "Available transformers: 59 registered"
+      "description": "Available transformers: 60 registered"
     },
     "AddPrefixParams": {
       "description": "Configuration for adding a prefix to column names.\n\nExample - All columns:\n```yaml\nadd_prefix:\n  prefix: \"src_\"\n```\n\nExample - Specific columns:\n```yaml\nadd_prefix:\n  prefix: \"raw_\"\n  columns: [\"id\", \"name\", \"value\"]\n```",
@@ -12308,6 +12355,57 @@
         "user_col"
       ],
       "title": "SessionizeParams",
+      "type": "object"
+    },
+    "SimulateParams": {
+      "additionalProperties": false,
+      "description": "Simulate new columns over existing rows, per entity, in time order.\n\nEvery input row and column is kept. The simulated columns use the same\ngenerators as `format: simulation` (range, random_walk, derived with\nprev/ema/delay/pid, scheduled_events, ...), and derived expressions can\nreference input columns by name.\n\nInput timestamps must be evenly spaced at `timestep` within each entity.\nRegularize irregular data upstream (for example with a generated time grid\nand a join) before this step.\n\nScenario: Model a pump from a tank's simulated outflow\n```yaml\ntransform:\n  steps:\n    - function: simulate\n      params:\n        entity_column: tank_id\n        timestamp_column: timestamp\n        timestep: 5m\n        seed: 7\n        columns:\n          - name: pump_flow_gpm\n            data_type: float\n            generator:\n              type: derived\n              expression: \"outflow_gpm * 1.02\"\n          - name: pump_discharge_psi\n            data_type: float\n            generator:\n              type: derived\n              expression: \"40 + 0.0008 * pump_flow_gpm ** 2\"\n          - name: motor_temp_c\n            data_type: float\n            generator:\n              type: random_walk\n              start: 55\n              min: 40\n              max: 90\n              volatility: 0.3\n```\n\nLimits (v1): Pandas engine only; no chaos and no cross-entity references;\nstateful functions start fresh on every run (state is not carried across\nincremental runs).",
+      "properties": {
+        "entity_column": {
+          "description": "Column identifying each entity (asset)",
+          "title": "Entity Column",
+          "type": "string"
+        },
+        "timestamp_column": {
+          "description": "Timestamp column of the input rows",
+          "title": "Timestamp Column",
+          "type": "string"
+        },
+        "timestep": {
+          "description": "Expected spacing between rows of an entity, e.g. '3s', '5m', '1h', '1d'",
+          "title": "Timestep",
+          "type": "string"
+        },
+        "seed": {
+          "default": 42,
+          "description": "Random seed for deterministic output",
+          "title": "Seed",
+          "type": "integer"
+        },
+        "columns": {
+          "description": "Columns to simulate",
+          "items": {
+            "$ref": "#/$defs/ColumnGeneratorConfig"
+          },
+          "title": "Columns",
+          "type": "array"
+        },
+        "scheduled_events": {
+          "description": "Scheduled events applied to simulated columns",
+          "items": {
+            "$ref": "#/$defs/ScheduledEvent"
+          },
+          "title": "Scheduled Events",
+          "type": "array"
+        }
+      },
+      "required": [
+        "entity_column",
+        "timestamp_column",
+        "timestep",
+        "columns"
+      ],
+      "title": "SimulateParams",
       "type": "object"
     },
     "SortParams": {

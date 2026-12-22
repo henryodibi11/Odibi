@@ -809,8 +809,37 @@ class SimulationEngine:
 
         return rows
 
+    def simulate_input(
+        self, input_by_entity: Dict[str, List[Tuple[datetime, Dict[str, Any]]]]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Simulate columns over existing rows instead of generated timestamps.
+
+        Used by the ``simulate`` transformer. Each input row seeds the simulated
+        row, so derived expressions and prev()/ema()/pid() can use input columns.
+
+        Args:
+            input_by_entity: Per entity, the (timestamp, input row) pairs in time order.
+
+        Returns:
+            Per entity, the completed rows (input columns plus simulated columns).
+        """
+        results: Dict[str, List[Dict[str, Any]]] = {}
+        for entity_name, input_rows in input_by_entity.items():
+            entity_idx = self.entity_names.index(entity_name)
+            entity_hash = hashlib.md5(entity_name.encode()).hexdigest()[:8]
+            entity_seed = self.config.scope.seed + int(entity_hash, 16) % (2**31)
+            entity_rng = np.random.default_rng(entity_seed)
+            results[entity_name] = self._generate_entity_rows(
+                entity_name, entity_idx, entity_rng, input_rows=input_rows
+            )
+        return results
+
     def _generate_entity_rows(
-        self, entity_name: str, entity_idx: int, entity_rng: np.random.Generator
+        self,
+        entity_name: str,
+        entity_idx: int,
+        entity_rng: np.random.Generator,
+        input_rows: Optional[List[Tuple[datetime, Dict[str, Any]]]] = None,
     ) -> List[Dict[str, Any]]:
         """Generate rows for a single entity.
 
@@ -818,6 +847,8 @@ class SimulationEngine:
             entity_name: Entity name
             entity_idx: Entity index (0-based)
             entity_rng: Entity-specific random number generator
+            input_rows: Existing (timestamp, row) pairs to simulate over instead of
+                generating timestamps from the scope (``simulate`` transformer).
 
         Returns:
             List of row dictionaries for this entity
@@ -846,16 +877,23 @@ class SimulationEngine:
             self.entity_state[entity_name] = {}
         entity_state = self.entity_state[entity_name]
 
-        for row_idx in range(self.total_rows):
-            row_timestamp = self.effective_start_time + timedelta(
-                seconds=self.timestep_seconds * row_idx
+        if input_rows is None:
+            steps = (
+                (
+                    self.effective_start_time + timedelta(seconds=self.timestep_seconds * idx),
+                    None,
+                )
+                for idx in range(self.total_rows)
             )
+        else:
+            steps = iter(input_rows)
 
+        for row_idx, (row_timestamp, input_row) in enumerate(steps):
             # Check downtime events
             if self._is_in_downtime(entity_name, row_timestamp):
                 continue
 
-            row = {}
+            row = dict(input_row) if input_row is not None else {}
 
             # Generate columns in dependency order
             for col_name in self.column_order:
