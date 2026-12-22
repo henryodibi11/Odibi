@@ -160,6 +160,29 @@ def _between(df, start, end):
     ]
 
 
+def test_recurring_events_cover_the_whole_batch_and_resume():
+    full = _series(("A",), 7)
+    params = dict(
+        columns=[_derived("power", "100.0")],
+        scheduled_events=[
+            dict(
+                type="forced_value",
+                entity="A",
+                column="power",
+                value=0,
+                start_time="2026-01-01T00:05:00Z",
+                recurrence="15m",
+                duration="1m",
+            )
+        ],
+    )
+    expected = [100, 0, 100, 100, 0, 100, 100]
+    assert _run(full, **params).power.tolist() == expected
+    first, state = _run_incremental(full.iloc[:3], None, **params)
+    second, _ = _run_incremental(full, state, **params)
+    assert pd.concat([first, second]).power.tolist() == expected
+
+
 def test_batches_give_the_same_rows_as_one_run():
     full = _series()
     expected = _run(full, seed=9, columns=STATEFUL)

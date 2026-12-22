@@ -1221,7 +1221,7 @@ class SimulationEngine:
                 continue
 
             # --- Recurring time-based events ---
-            if pe.occurrence_windows:
+            if pe.recurrence_td:
                 for occ_start, occ_end in pe.occurrence_windows:
                     if occ_start <= timestamp <= occ_end:
                         active.append((pe, occ_start, occ_end))

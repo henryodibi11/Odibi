@@ -225,6 +225,7 @@ This ensures all conditional branches are exercised in CI.
   - `tests/unit/connections/test_azure_sql_coverage.py`
 
 - `transformers/` module coverage:
+  - `simulation.py`: `test_simulate.py` checks batch continuity, replay, failed writes and Polars parity. Run `test_simulate_spark.py` on Linux with a real JVM and `-m extras`; Windows removes it during collection.
   - `__init__.py` — register_standard_library fully tested
   - `validation.py`
   - `advanced.py` — Pandas paths for sessionize, split_events_by_period all covered. Remaining: Spark SQL paths — diminishing returns
@@ -399,6 +400,8 @@ wsl -d Ubuntu-22.04 -- bash -c "cd /mnt/d/odibi && pip install -e '.[dev]' && py
 ```
 
 ## Testing Gotchas & Lessons Learned
+
+For simulation checkpoints, stage updates in `NodeExecutor._pending_state` and test a failed write followed by a retry through `PipelineManager`. Direct transformer calls miss the catalog JSON round trip and the commit boundary.
 
 **Read this before writing mock-based Spark tests. These pitfalls cost significant time to figure out.**
 

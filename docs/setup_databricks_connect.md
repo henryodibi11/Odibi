@@ -38,7 +38,7 @@ version must match the serverless environment. Do not blindly install the latest
 Connect version. Runtime must be at least the Connect version; match the
 major/minor line and Python minor version (especially for UDFs).
 
-Odibi's current `pyarrow>=14,<17` constraint is compatible with the inspected
+Odibi accepts `pyarrow>=14,<19`. The previously inspected range `>=14,<17` overlaps
 Connect 15.4.10 and 16.4.4 metadata. This is not a claim that arbitrary future
 Connect versions work with that constraint. No unbounded Connect extra is provided:
 select the version explicitly for your workspace.

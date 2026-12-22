@@ -65,7 +65,7 @@ Input → Parse → Transform → Validate → Output
 - Library constraints: [e.g., "Use python-docx only, no LLM dependency"]
 - Max PR size: 250 LOC per PR (500 absolute max)
 - No new dependencies unless explicitly approved
-- pyarrow constraint: `pyarrow<17.0.0,>=14.0.0`
+- PyArrow constraint: check `pyproject.toml` and the selected PySpark SQL extra.
 
 ### Anti-Patterns to Avoid
 - Don't add classes with mutable state — use standalone functions

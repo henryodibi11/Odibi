@@ -18,7 +18,7 @@ Common Delta Lake errors you'll hit while building odibi pipelines, with the sym
 | 6 | [Restore to previous version](#6-restore-to-a-previous-version) | corrupted/bad write recovery |
 | 7 | [Time travel queries](#7-time-travel-queries) | `versionAsOf`, `timestampAsOf` |
 | 8 | [Z-ORDER optimization](#8-z-order-optimization) | small files, slow filtered reads |
-| 9 | [pyarrow / deltalake version conflicts](#9-pyarrow--deltalake-version-conflicts) | `<17.0.0,>=14.0.0`, `schema_mode` vs `overwrite_schema` |
+| 9 | [pyarrow / deltalake version conflicts](#9-pyarrow--deltalake-version-conflicts) | `>=14,<19`, `schema_mode` vs `overwrite_schema` |
 | 10 | [Databricks vs local Delta differences](#10-databricks-vs-local-delta-behavior-differences) | API surface mismatch |
 
 ---
@@ -514,14 +514,14 @@ The `deltalake` Python package has breaking changes between 0.x and 1.x:
 | Engine kwarg | `engine="rust"` accepted | removed (Rust is sole engine) |
 | pyarrow floor | `>=14.0.0` | `>=18.0.0` |
 
-odibi pins `deltalake>=0.18.0,<0.30.0` (resolves to 0.25.5 with `pyarrow<17.0.0,>=14.0.0`). Databricks clusters often pre-install `deltalake==1.5.1` and `pyarrow>=18`, which conflict with odibi's pins.
+Odibi accepts `deltalake>=0.18.0,<0.30.0` and `pyarrow>=14,<19`. PyArrow 18 fits those bounds, but deltalake 1.x does not.
 
 **Fix**
 
 In a Databricks notebook running odibi:
 
 ```python
-%pip install "deltalake>=0.18.0,<0.30.0" "pyarrow<17.0.0,>=14.0.0"
+%pip install "deltalake>=0.18.0,<0.30.0" "pyarrow>=14,<19"
 %restart_python
 ```
 

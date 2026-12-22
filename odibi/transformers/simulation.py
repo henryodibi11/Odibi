@@ -25,7 +25,7 @@ class SimulateParams(BaseModel):
     """
     Simulate new columns over existing rows, per entity, in time order.
 
-    Every input row and column is kept. The simulated columns use the same
+    Each output row keeps its input columns. The simulated columns use the same
     generators as `format: simulation` (range, random_walk, derived with
     prev/ema/delay/pid, scheduled_events, ...), and derived expressions can
     reference input columns by name.
@@ -37,7 +37,7 @@ class SimulateParams(BaseModel):
     With `incremental: true`, each entity continues from the state saved by the
     last successful run (in the system catalog's meta_state), rows already
     simulated are skipped, and simulating in batches gives the same rows as one
-    big run. Runs on Pandas, Polars and Spark (one entity per Spark task).
+    big run. Runs on Pandas, Polars and Spark (grouped by entity).
 
     Scenario: Model a pump from a tank's simulated outflow
     ```yaml
@@ -167,6 +167,7 @@ def _simulate_frame(
     for col in (params.entity_column, params.timestamp_column):
         if col not in df.columns:
             raise ValueError(f"simulate: input has no column '{col}'")
+    df = df.reset_index(drop=True)
     timestamps = pd.to_datetime(df[params.timestamp_column], utc=True)
     _validate_input(df, params, timestamps)
 
@@ -210,9 +211,9 @@ def _simulate_frame(
     override_names = {e for c in params.columns for e in c.entity_overrides}
     config = SimulationConfig(
         scope={
-            "start_time": timestamps.min().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "start_time": timestamps.min().isoformat(),
             "timestep": params.timestep,
-            "row_count": 1,
+            "end_time": timestamps.max().isoformat(),
             "seed": params.seed,
         },
         entities={"names": sorted(set(entity_names) | override_names)},
@@ -224,7 +225,7 @@ def _simulate_frame(
         config,
         random_walk_state={e: s.get("rw", {}) for e, s in saved.items()},
         scheduled_event_state={e: s.get("se", {}) for e, s in saved.items()},
-        entity_state={e: s.get("entity_state", {}) for e, s in saved.items()},
+        entity_state={e: dict(s["entity_state"]) for e, s in saved.items()},
     )
     if engine.cross_entity_enabled:
         raise ValueError("simulate: cross-entity references are not supported")
@@ -243,6 +244,9 @@ def _simulate_frame(
         if col.data_type == "int":
             values = values.astype("Float64").round().astype("Int64")
         out[col.name] = values
+
+    if not params.incremental:
+        return out, {}, skipped
 
     last_ts = timestamps.groupby(entities).max()
     entity_state = engine.get_entity_state_final()
@@ -264,12 +268,17 @@ def _simulate_frame(
 
 
 def _simulate_spark(
-    df: Any, params: SimulateParams, prior: Dict[str, Dict[str, Any]]
+    context: EngineContext, params: SimulateParams, prior: Dict[str, Dict[str, Any]]
 ) -> Tuple[Any, Dict[str, Dict[str, Any]]]:
-    """Simulate each entity in its own Spark task with the Pandas logic."""
+    """Simulate Spark groups with the Pandas logic."""
     from pyspark.sql import functions as F
     from pyspark.sql import types as T
 
+    df = context.df
+    if _SPARK_STATE_COLUMN in df.columns or any(
+        c.name == _SPARK_STATE_COLUMN for c in params.columns
+    ):
+        raise ValueError(f"simulate: reserved column name {_SPARK_STATE_COLUMN}")
     spark_types = {"int": T.LongType(), "float": T.DoubleType(), "boolean": T.BooleanType()}
     schema = T.StructType(
         list(df.schema.fields)
@@ -297,7 +306,9 @@ def _simulate_spark(
     result = df.groupBy(entity_column).applyInPandas(run, schema)
     new_state: Dict[str, Dict[str, Any]] = {}
     if params.incremental:
-        result = result.cache()
+        # Only cache when the executor owns cleanup after the write or a failure.
+        if context._persisted_dfs is not None:
+            context._persisted_dfs.append(result.cache())
         rows = (
             result.where(F.col(_SPARK_STATE_COLUMN).isNotNull())
             .select(entity_column, _SPARK_STATE_COLUMN)
@@ -327,7 +338,7 @@ def simulate(context: EngineContext, params: SimulateParams) -> EngineContext:
     skipped = None
 
     if library == "pyspark":
-        out, new_state = _simulate_spark(df, params, prior)
+        out, new_state = _simulate_spark(context, params, prior)
     elif library == "polars":
         import polars as pl
 

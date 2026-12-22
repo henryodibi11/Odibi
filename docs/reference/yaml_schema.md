@@ -4617,7 +4617,7 @@ Simulate columns over the input rows (Pandas, Polars or Spark).
 
 Simulate new columns over existing rows, per entity, in time order.
 
-Every input row and column is kept. The simulated columns use the same
+Each output row keeps its input columns. The simulated columns use the same
 generators as `format: simulation` (range, random_walk, derived with
 prev/ema/delay/pid, scheduled_events, ...), and derived expressions can
 reference input columns by name.
@@ -4629,7 +4629,7 @@ and a join) before this step.
 With `incremental: true`, each entity continues from the state saved by the
 last successful run (in the system catalog's meta_state), rows already
 simulated are skipped, and simulating in batches gives the same rows as one
-big run. Runs on Pandas, Polars and Spark (one entity per Spark task).
+big run. Runs on Pandas, Polars and Spark (grouped by entity).
 
 Scenario: Model a pump from a tank's simulated outflow
 ```yaml

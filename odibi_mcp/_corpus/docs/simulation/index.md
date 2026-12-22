@@ -51,6 +51,7 @@ Work through the simulation docs in order, or jump to what you need:
 | :material-function-variant: [Stateful Functions](stateful_functions.md) | `prev()`, `ema()`, `pid()`, `delay()` — history-dependent values |
 | :material-puzzle: [Advanced Features](advanced_features.md) | Cross-entity references, overrides, scheduled events (recurring, condition-based, ramp), chaos |
 | :material-sync: [Incremental Mode](incremental.md) | Continuous data generation across pipeline runs |
+| :material-transit-connection-variant: [Simulate as a Transformation](simulate_transform.md) | Simulate over existing rows so one asset's output drives the next |
 | :material-chef-hat: [Patterns & Recipes](patterns.md) | Real-world scenarios: IoT fleets, batch reactors, order streams |
 | :material-flask: [Process Simulation](process_simulation.md) | ChemE and process control: FOPTD, PID loops, reactor dynamics |
 

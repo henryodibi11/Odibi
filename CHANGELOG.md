@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.20.0] — 2026-12-22
+
 ### Added
 
 - **Incremental `simulate`** (`incremental: true`): each entity continues from the
@@ -15,10 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   included. State is saved only after the write succeeds; gaps and a changed
   `timestep` fail with a clear message. Optional `state_key`.
 - **`simulate` on Polars and Spark.** Polars converts through Pandas; Spark simulates
-  each entity in its own task with `applyInPandas`, matching the Pandas output.
+  groups rows by entity for parallel simulation with `applyInPandas`.
 
 ### Changed
 
+- Odibi accepts PyArrow 14 through 18. The Spark, all and dev extras install
+  PySpark's SQL dependencies so PySpark 4.2 gets PyArrow 18 and Pandas 2.2 or later.
 - **`sequential` columns in `simulate` count per entity**, so an entity's values no
   longer depend on which other entities are in the batch.
 

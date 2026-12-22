@@ -56,6 +56,7 @@ class EngineContext:
         # transforms such as simulate); the node executor loads it.
         self.state: Any = None
         self._state_out: Dict[str, Any] = {}
+        self._persisted_dfs: Optional[list[Any]] = None
 
     def save_state(self, value: Any) -> None:
         """Record state for this step; the node saves it after a successful write."""

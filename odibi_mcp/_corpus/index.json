@@ -847,6 +847,12 @@
       "summary": "!!! info \"Not a chemical engineer? You're still in the right place\""
     },
     {
+      "path": "docs/simulation/simulate_transform.md",
+      "title": "Simulate as a Transformation",
+      "section": "simulation",
+      "summary": "**Run the simulation engine over data you already have.** `format: simulation` generates rows from nothing. The `simulate` transformer takes existing rows, real or simulated, and adds simulated column"
+    },
+    {
       "path": "docs/simulation/simulation_playbook.md",
       "title": "Simulation Execution Playbook",
       "section": "simulation",

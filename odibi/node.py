@@ -2035,6 +2035,7 @@ class NodeExecutor:
                 f"key '{key}'. Give each step its own state_key."
             )
         self._pending_state[key] = None  # reserve the key for this execution
+        engine_ctx._persisted_dfs = self._persisted_dfs
         saved = self.state_manager.get_hwm(key) if self.state_manager else None
         engine_ctx.state = json.loads(saved) if isinstance(saved, str) else saved
         return key
