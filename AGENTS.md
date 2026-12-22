@@ -92,7 +92,7 @@ python scripts/run_test_campaign.py # End-to-end pattern validation
 **Do NOT flag Spark engine coverage as a problem.** Its coverage number is misleading:
 - Spark is tested via mock-based tests in `tests/integration/test_patterns_spark_mock.py`
 - Spark is **formally validated on Databricks Serverless** (Spark 4.1.0) — see `SPARK_VALIDATION.md`
-- CI skips real Spark tests (no JVM available)
+- Extras and SQL CI run real Spark simulation parity with Java 17. Use a fresh interpreter for real Spark checks because catalog tests replace `pyspark.sql` during collection.
 
 The test strategy is: **mock logic in CI, validate behavior in Databricks prod.**
 
