@@ -745,6 +745,12 @@
       "summary": "Every simulation is built from three concepts. Understand these and you can generate any dataset."
     },
     {
+      "path": "docs/simulation/equipment_recipes.md",
+      "title": "Build a reusable pump recipe",
+      "section": "simulation",
+      "summary": "Define the power equation once, then use it for a standard pump and a booster. The first consumes generated flow. The second reads a CSV, changes the head and adds a measurement without copying the or"
+    },
+    {
       "path": "docs/simulation/equipment_reference.md",
       "title": "Manufacturing Equipment Reference",
       "section": "simulation",
@@ -772,7 +778,7 @@
       "path": "docs/simulation/index.md",
       "title": "Simulation",
       "section": "simulation",
-      "summary": "**Generate realistic synthetic data for any domain - manufacturing, operations, IoT, process control, business - directly in your pipeline YAML. No code needed.**"
+      "summary": "[Build a reusable pump recipe](equipment_recipes.md) to apply the same equations to generated flow and an existing CSV, then add a measurement to a variant."
     },
     {
       "path": "docs/simulation/patterns/business_it.md",

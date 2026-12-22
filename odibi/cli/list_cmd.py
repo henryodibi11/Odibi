@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import sys
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel
@@ -138,11 +139,59 @@ def list_connections_command(args) -> int:
     return 0
 
 
+def _recipe_registry(args):
+    from odibi.recipes import get_recipe_registry
+    from odibi.utils import load_yaml_with_env
+
+    if not getattr(args, "config", None):
+        return get_recipe_registry()
+    try:
+        project = load_yaml_with_env(args.config)
+        return get_recipe_registry(project.get("recipes"))
+    except (OSError, ValueError, TypeError) as exc:
+        # Loader exceptions can include substituted credentials or YAML excerpts.
+        print(
+            f"Cannot load project recipes ({type(exc).__name__}). Check imports, environment and definitions.",
+            file=sys.stderr,
+        )
+        return None
+
+
+def _project_parameters(recipe):
+    return {
+        name: {
+            **spec.model_dump(exclude={"default", "allowed"}, exclude_none=True),
+            "required": spec.required,
+        }
+        for name, spec in recipe.parameters.items()
+    }
+
+
 def explain_command(args) -> int:
     """Explain a transformer, pattern, or connection."""
     _ensure_initialized()
 
-    name = args.name
+    name = getattr(args, "recipe_name", None) or args.name
+    if getattr(args, "recipe_name", None) and args.name != "recipe":
+        print("Usage: odibi explain recipe NAME [--config PROJECT]", file=sys.stderr)
+        return 1
+    if getattr(args, "config", None):
+        registry = _recipe_registry(args)
+        if registry is None:
+            return 1
+        recipe = registry.get(name)
+        if recipe is None:
+            print(f"Unknown recipe: {name}", file=sys.stderr)
+            return 1
+        print(f"Recipe: {name}")
+        for key, spec in _project_parameters(recipe).items():
+            print(f"  {key}: {json.dumps(spec)}")
+        for key in recipe.required_vars:
+            print(f"  {key}: required")
+        for key in recipe.optional_vars:
+            print(f"  {key}: optional")
+        print("Template fields:", ", ".join(recipe.template))
+        return 0
     found = False
 
     # Check transformers
@@ -385,9 +434,10 @@ def _extract_pattern_params(pattern_cls) -> List[Dict[str, Any]]:
 
 def list_recipes_command(args) -> int:
     """List all available recipes."""
-    from odibi.recipes import get_recipe_registry
-
-    registry = get_recipe_registry()
+    registry = _recipe_registry(args)
+    if registry is None:
+        return 1
+    project = bool(getattr(args, "config", None))
     recipes = registry.list_recipes()
 
     if not recipes:
@@ -403,9 +453,12 @@ def list_recipes_command(args) -> int:
             result.append(
                 {
                     "name": name,
-                    "description": recipe.description or "",
+                    "description": "" if project else recipe.description or "",
                     "required_vars": recipe.required_vars,
-                    "optional_vars": recipe.optional_vars,
+                    "optional_vars": dict.fromkeys(recipe.optional_vars)
+                    if project
+                    else recipe.optional_vars,
+                    **({"parameters": _project_parameters(recipe)} if project else {}),
                     "template_keys": list(recipe.template.keys()),
                 }
             )
@@ -415,7 +468,11 @@ def list_recipes_command(args) -> int:
         print("=" * 70)
         for name in names:
             recipe = recipes[name]
-            desc = (recipe.description or "No description").strip().split("\n")[0]
+            desc = (
+                ", ".join(recipe.template)
+                if project
+                else (recipe.description or "No description").strip().split("\n")[0]
+            )
             if len(desc) > 50:
                 desc = desc[:47] + "..."
             print(f"  {name:<28} {desc}")
@@ -467,6 +524,7 @@ def add_list_parser(subparsers):
 
     # odibi list recipes
     recipe_parser = list_subparsers.add_parser("recipes", help="List all available recipes")
+    recipe_parser.add_argument("--config", help="Include project recipes and imports")
     recipe_parser.add_argument(
         "--format",
         "-f",
@@ -482,8 +540,10 @@ def add_explain_parser(subparsers):
         "explain", help="Explain a transformer, pattern, or connection"
     )
     explain_parser.add_argument(
-        "name", help="Name of the transformer, pattern, or connection to explain"
+        "name", help="Name of the transformer, pattern, connection or recipe to explain"
     )
+    explain_parser.add_argument("recipe_name", nargs="?", help="Recipe name after 'recipe'")
+    explain_parser.add_argument("--config", help="Explain a recipe from a project and its imports")
 
 
 def list_command(args) -> int:

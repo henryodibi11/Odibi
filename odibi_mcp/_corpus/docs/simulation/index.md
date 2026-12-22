@@ -1,5 +1,7 @@
 # Simulation
 
+[Build a reusable pump recipe](equipment_recipes.md) to apply the same equations to generated flow and an existing CSV, then add a measurement to a variant.
+
 **Generate realistic synthetic data for any domain - manufacturing, operations, IoT, process control, business - directly in your pipeline YAML. No code needed.**
 
 Simulation is Odibi's built-in data generator. Define what you need in YAML, and the framework produces time-series, categorical, relational, and process data that behaves like the real thing. Swap to real sources later - your downstream pipeline stays unchanged.

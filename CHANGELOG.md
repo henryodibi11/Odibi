@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.21.0] — 2026-12-22
+
+### Added
+
+- Project recipes can declare typed `parameters` with defaults, bounds and choices. Typed recipes reject unknown `recipe_vars`. Legacy-only recipes remain permissive.
+- Use `$patch` and `$append` to edit inherited lists without copying them. Plain lists still replace the original list.
+- Inspect project recipes with `odibi list recipes --config project.yaml` and `odibi explain recipe NAME --config project.yaml`. The [pump tutorial](https://henryodibi11.github.io/Odibi/simulation/equipment_recipes/) demonstrates both generated and file inputs.
+
 ## [3.20.0] — 2026-12-22
 
 ### Added
