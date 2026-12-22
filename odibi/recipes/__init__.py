@@ -38,6 +38,8 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
+from odibi.recipes.parameters import RecipeParameter
+
 logger = logging.getLogger(__name__)
 
 # Pattern matches ${recipe.var_name} - uses "recipe." prefix to avoid collision
@@ -74,6 +76,7 @@ class RecipeConfig(BaseModel):
     optional_vars: Dict[str, Any] = Field(
         default_factory=dict, description="Optional variables with default values"
     )
+    parameters: Dict[str, RecipeParameter] = Field(default_factory=dict)
     template: Dict[str, Any] = Field(description="Partial NodeConfig fields to merge into the node")
 
     @model_validator(mode="after")
@@ -85,6 +88,11 @@ class RecipeConfig(BaseModel):
                 f"Recipe template cannot contain reserved fields: {bad_keys}. "
                 f"These are set by the node, not the recipe."
             )
+        for name in self.parameters:
+            if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", name):
+                raise ValueError(f"Invalid recipe parameter name: {name}")
+            if name in self.required_vars or name in self.optional_vars:
+                raise ValueError(f"Parameter '{name}' is also declared as a legacy variable")
         return self
 
     @model_validator(mode="after")
@@ -208,6 +216,7 @@ class RecipeRegistry:
                 extends=None,  # Inheritance resolved
                 required_vars=merged_required,
                 optional_vars=merged_optional,
+                parameters={**parent.parameters, **recipe.parameters},
                 template=merged_template,
             )
             resolved[name] = merged_recipe
@@ -263,6 +272,29 @@ def _substitute_recipe_vars(
     return obj
 
 
+def _edit_list(items: List[Any], edit: Dict[str, Any]) -> List[Any]:
+    """Patch unique existing items in place, then append in declaration order."""
+    if edit.keys() - {"$by", "$patch", "$append"} or ("$by" in edit and "$patch" not in edit):
+        raise ValueError("Expected $patch with optional $by, or $append")
+    additions = edit.get("$append", [])
+    patches = edit.get("$patch", {})
+    key = edit.get("$by", "name")
+    if not isinstance(additions, list) or not isinstance(patches, dict) or not isinstance(key, str):
+        raise ValueError("Expected a list for $append, mapping for $patch and string for $by")
+    result = list(items)
+    for target, changes in patches.items():
+        matches = [
+            i for i, item in enumerate(items) if isinstance(item, dict) and item.get(key) == target
+        ]
+        if not isinstance(target, str) or len(matches) != 1:
+            raise ValueError(f"$patch requires exactly one match for {key}={target}")
+        if not isinstance(changes, dict) or key in changes:
+            raise ValueError(f"$patch must be a mapping without the identity field '{key}'")
+        index = matches[0]
+        result[index] = _deep_merge_recipe(items[index], changes)
+    return result + copy.deepcopy(additions)
+
+
 def _deep_merge_recipe(
     recipe_template: Dict[str, Any], node_overrides: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -276,7 +308,11 @@ def _deep_merge_recipe(
     result = copy.deepcopy(recipe_template)
 
     for key, node_value in node_overrides.items():
-        if key in result and isinstance(result[key], dict) and isinstance(node_value, dict):
+        if isinstance(node_value, dict) and node_value.keys() & {"$append", "$patch", "$by"}:
+            if not isinstance(result.get(key), list):
+                raise ValueError(f"Recipe list edit requires an existing list at '{key}'")
+            result[key] = _edit_list(result[key], node_value)
+        elif key in result and isinstance(result[key], dict) and isinstance(node_value, dict):
             result[key] = _deep_merge_recipe(result[key], node_value)
         else:
             result[key] = copy.deepcopy(node_value)
@@ -301,17 +337,7 @@ def resolve_recipes(config_dict: Dict[str, Any]) -> Dict[str, Any]:
     """
     config_dict = copy.deepcopy(config_dict)
 
-    # Build registry
-    registry = RecipeRegistry()
-    registry.load_builtins()
-
-    # Load inline recipes
-    inline_recipes = config_dict.pop("recipes", None)
-    if inline_recipes and isinstance(inline_recipes, dict):
-        registry.load_inline(inline_recipes)
-
-    # Resolve recipe inheritance chains
-    registry._resolve_inheritance()
+    registry = get_recipe_registry(config_dict.pop("recipes", None))
 
     # If no recipes defined or referenced, return early
     if not registry.list_recipes():
@@ -347,6 +373,26 @@ def _expand_recipe_node(node: Dict[str, Any], registry: RecipeRegistry) -> Dict[
 
     # Validate required vars
     all_vars = dict(recipe.optional_vars)  # Start with defaults
+    if not isinstance(recipe_vars, dict):
+        raise ValueError(f"Node '{node_name}': recipe_vars must be a mapping")
+    if recipe.parameters:
+        unknown = set(recipe_vars).difference(
+            recipe.parameters, recipe.required_vars, recipe.optional_vars
+        )
+        if unknown:
+            raise ValueError(
+                f"Node '{node_name}': unknown variables for recipe '{recipe_name}': {sorted(map(str, unknown))}"
+            )
+        for name, spec in recipe.parameters.items():
+            label = f"Node '{node_name}', recipe '{recipe_name}', parameter '{name}'"
+            if name not in recipe_vars and spec.required:
+                raise ValueError(f"{label} is required")
+            value = recipe_vars.get(name, spec.default)
+            try:
+                spec.check_value(value)
+            except ValueError as exc:
+                raise ValueError(f"{label}: {exc}") from exc
+            all_vars[name] = value
     all_vars.update(recipe_vars)  # User overrides
 
     missing = [v for v in recipe.required_vars if v not in all_vars]
@@ -376,8 +422,13 @@ def _expand_recipe_node(node: Dict[str, Any], registry: RecipeRegistry) -> Dict[
 
 
 # Convenience function for CLI
-def get_recipe_registry() -> RecipeRegistry:
-    """Get a fully loaded recipe registry (built-ins only)."""
+def get_recipe_registry(recipes: Optional[Dict[str, Any]] = None) -> RecipeRegistry:
+    """Resolve the same built-in and project recipes for discovery and execution."""
     registry = RecipeRegistry()
     registry.load_builtins()
+    if recipes is not None:
+        if not isinstance(recipes, dict):
+            raise ValueError("recipes must be a mapping")
+        registry.load_inline(recipes)
+    registry._resolve_inheritance()
     return registry

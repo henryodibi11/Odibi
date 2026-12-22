@@ -401,6 +401,8 @@ wsl -d Ubuntu-22.04 -- bash -c "cd /mnt/d/odibi && pip install -e '.[dev]' && py
 
 ## Testing Gotchas & Lessons Learned
 
+`tests/unit/test_project_recipes.py` runs the three named files directly from `docs/simulation/equipment_recipes.md` and checks the pump outputs. Keep the fenced filenames intact. Inheritance edits run before placeholder substitution, so patch concrete lists in child recipes and parameter-supplied lists on the node.
+
 For simulation checkpoints, stage updates in `NodeExecutor._pending_state` and test a failed write followed by a retry through `PipelineManager`. Direct transformer calls miss the catalog JSON round trip and the commit boundary.
 
 **Read this before writing mock-based Spark tests. These pitfalls cost significant time to figure out.**

@@ -4,6 +4,8 @@
     Recipes are reusable node-level templates with variable substitution.
     Write a pattern once, reuse it everywhere. **Zero boilerplate, full control.**
 
+For a complete project, [build a reusable pump recipe](../simulation/equipment_recipes.md). It combines an imported baseline, a variant, input validation and two local data sources.
+
 ## Why Recipes?
 
 In a typical data platform, you'll write the same patterns dozens of times:
@@ -318,6 +320,71 @@ odibi explain silver_scd2
 odibi templates show silver_dedup
 ```
 
+## Typed parameters
+
+Starting with Odibi 3.21, declare `parameters` to validate `recipe_vars` before substitution. This works for any node recipe. For example, restrict a file reader to two formats:
+
+```yaml
+recipes:
+  local_input:
+    parameters:
+      path: {type: string}
+      format: {type: string, allowed: [csv, parquet], default: csv}
+    template:
+      read: {connection: lake, path: "${recipe.path}", format: "${recipe.format}"}
+```
+
+Use `recipe: local_input` and `recipe_vars: {path: readings.csv}` on a node. Omitting a default makes the parameter required. A misspelled key like `formatt` fails instead of silently using `csv`.
+
+| Declaration | Accepted input |
+|---|---|
+| `type: int` | YAML integer, not a boolean or quoted number |
+| `type: float` | Finite number, including integers |
+| `type: string` or `type: bool` | A string or a boolean respectively. Quote ambiguous strings like `"off"`. |
+| `type: list` or `type: dict` | A list or mapping. The destination field validates the contents. |
+| `gt`, `ge`, `lt`, `le` | Numeric bounds: greater than, at least, less than, at most. Use at most one lower and one upper bound. |
+| `allowed` | Nonempty list of permitted values of the declared type |
+
+Defaults and choices must satisfy the declaration. Parameter names use letters, digits and underscores and cannot start with a digit. A child inherits parameters by name. Redeclaring one replaces its **entire declaration**, so repeat any bounds you want to keep. A whole `"${recipe.events}"` placeholder preserves a list; a placeholder inside an expression becomes text. Use numeric parameters for numeric expressions and never interpolate untrusted expressions.
+
+Existing `required_vars` and `optional_vars` remain supported. You can mix them with typed parameters under distinct names. Once a recipe has at least one typed parameter, it rejects undeclared `recipe_vars`, including on inherited recipes. Legacy-only recipes keep their previous behavior.
+
+## Edit lists without replacing them
+
+Use a normal YAML list to replace the entire inherited list. To keep existing items, put an edit mapping where the list would go in a child template or node override:
+
+```yaml
+transform:
+  steps:
+    $by: function
+    $patch:
+      simulate:
+        params:
+          columns:
+            $patch:
+              head_m:
+                generator: {value: 60}
+            $append:
+              - name: pressure_kpa
+                data_type: float
+                generator: {type: derived, expression: "9.81 * head_m"}
+```
+
+1. `$patch` selects one existing item per string key. The default identity field is `name`. Use `$by: function` for a step. Missing or ambiguous matches fail. You cannot rename the identity field in a patch.
+2. Odibi merges the selected mapping recursively, preserving list order. Omitted fields stay in place. To discard old fields, replace the list instead.
+3. `$append` adds a list of items at the end. It also works alone, for example `steps: {$append: [{function: my_transform}]}`. It does not deduplicate items.
+
+Inheritance happens before variable substitution. Patch a concrete list in a parent template, not a placeholder that will later become a list. Node overrides apply after substitution. If two steps have the same function, supply a full replacement list instead of guessing which step to patch.
+
+## Discover project recipes
+
+```bash
+odibi list recipes --config project.yaml --format json
+odibi explain recipe local_input --config project.yaml
+```
+
+`--config` loads project imports, environment substitutions and inheritance without running a pipeline. Supply the same environment variables as a normal run. Project output lists names, template fields, variable requirements, types and numeric bounds. It omits template bodies, descriptions, choices and default values. Inspect the source YAML for those. Without `--config`, discovery uses built-ins only.
+
 ## Inline Recipes
 
 Define project-specific recipes directly in your YAML file under the `recipes:` key:
@@ -469,7 +536,7 @@ pipelines:
 | `${recipe.var}` syntax | Avoids collision with `${ENV_VAR}`, `${vars.x}`, `${date:x}` |
 | YAML-to-YAML preprocessing | Works with all engines, no runtime overhead |
 | Deep merge (not shallow) | Lets you override one nested field without losing others |
-| Lists replace entirely | Prevents ambiguity about list ordering/dedup |
+| Plain lists replace entirely | Use explicit `$patch` or `$append` to preserve inherited entries |
 | Child wins on conflicts | Matches CSS/inheritance mental model |
 | Built-ins are YAML files | Easy to read, copy, and customize |
 

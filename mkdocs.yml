@@ -101,6 +101,7 @@ nav:
       - Advanced Features: simulation/advanced_features.md
       - Incremental Mode: simulation/incremental.md
       - Simulate as a Transformation: simulation/simulate_transform.md
+      - Reusable Equipment Recipes: simulation/equipment_recipes.md
       - Patterns & Recipes:
           - Overview: simulation/patterns/index.md
           - Foundational (1-8): simulation/patterns/foundations.md
