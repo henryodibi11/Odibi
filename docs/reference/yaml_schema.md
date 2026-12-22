@@ -4612,6 +4612,67 @@ saturation_properties:
 | **prefix** | str | No | - | Prefix for output columns |
 
 ---
+#### `simulate` (SimulateParams) {#simulateparams}
+Simulate columns over the input rows (Pandas only).
+
+Simulate new columns over existing rows, per entity, in time order.
+
+Every input row and column is kept. The simulated columns use the same
+generators as `format: simulation` (range, random_walk, derived with
+prev/ema/delay/pid, scheduled_events, ...), and derived expressions can
+reference input columns by name.
+
+Input timestamps must be evenly spaced at `timestep` within each entity.
+Regularize irregular data upstream (for example with a generated time grid
+and a join) before this step.
+
+Scenario: Model a pump from a tank's simulated outflow
+```yaml
+transform:
+  steps:
+    - function: simulate
+      params:
+        entity_column: tank_id
+        timestamp_column: timestamp
+        timestep: 5m
+        seed: 7
+        columns:
+          - name: pump_flow_gpm
+            data_type: float
+            generator:
+              type: derived
+              expression: "outflow_gpm * 1.02"
+          - name: pump_discharge_psi
+            data_type: float
+            generator:
+              type: derived
+              expression: "40 + 0.0008 * pump_flow_gpm ** 2"
+          - name: motor_temp_c
+            data_type: float
+            generator:
+              type: random_walk
+              start: 55
+              min: 40
+              max: 90
+              volatility: 0.3
+```
+
+Limits (v1): Pandas engine only; no chaos and no cross-entity references;
+stateful functions start fresh on every run (state is not carried across
+incremental runs).
+
+[Back to Catalog](#nodeconfig)
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| **entity_column** | str | Yes | - | Column identifying each entity (asset) |
+| **timestamp_column** | str | Yes | - | Timestamp column of the input rows |
+| **timestep** | str | Yes | - | Expected spacing between rows of an entity, e.g. '3s', '5m', '1h', '1d' |
+| **seed** | int | No | `42` | Random seed for deterministic output |
+| **columns** | List[[ColumnGeneratorConfig](#columngeneratorconfig)] | Yes | - | Columns to simulate |
+| **scheduled_events** | List[[ScheduledEvent](#scheduledevent)] | No | `PydanticUndefined` | Scheduled events applied to simulated columns |
+
+---
 #### `unit_convert` (UnitConvertParams) {#unitconvertparams}
 Convert columns from one unit to another.
 
@@ -4856,7 +4917,7 @@ entities:
 
 ---
 ### `ColumnGeneratorConfig`
-> *Used in: [SimulationConfig](#simulationconfig)*
+> *Used in: [SimulateParams](#simulateparams), [SimulationConfig](#simulationconfig)*
 
 Configuration for a simulated column.
 
@@ -4888,7 +4949,7 @@ Example:
 
 ---
 ### `ScheduledEvent`
-> *Used in: [SimulationConfig](#simulationconfig)*
+> *Used in: [SimulateParams](#simulateparams), [SimulationConfig](#simulationconfig)*
 
 Scheduled event that modifies simulation behavior at specific times or conditions.
 

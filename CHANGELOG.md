@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`simulate` transformer** runs the simulation engine over existing rows, per
+  entity and in time order, so one asset's output can drive the next asset's model
+  (for example, a pump simulated from a tank's written outflow). Input columns are
+  usable in derived expressions and stateful functions. Input timestamps must be
+  evenly spaced at `timestep`. Pandas engine only; state is not carried across runs.
+
+### Fixed
+
+- **Incremental simulation state** (random walk, scheduled event and
+  prev/ema/delay/pid state) is now saved only after the node's write succeeds.
+  A failed or retried attempt no longer advances the state.
+
 ## [3.18.0] — 2026-11-14
 
 ### Added

@@ -100,6 +100,7 @@ nav:
       - Stateful Functions: simulation/stateful_functions.md
       - Advanced Features: simulation/advanced_features.md
       - Incremental Mode: simulation/incremental.md
+      - Simulate as a Transformation: simulation/simulate_transform.md
       - Patterns & Recipes:
           - Overview: simulation/patterns/index.md
           - Foundational (1-8): simulation/patterns/foundations.md
