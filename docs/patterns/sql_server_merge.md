@@ -245,7 +245,7 @@ Ask yourself: "What columns make each row unique?" This is usually your primary 
 | `primary_key_on_merge_keys` | bool | false | Create clustered PK on merge keys (with auto_create_table) |
 | `index_on_merge_keys` | bool | false | Create nonclustered index on merge keys |
 | `schema_evolution` | object | None | Handle schema differences |
-| `batch_size` | int | None | Chunk large writes for memory efficiency |
+| `batch_size` | int | None | Rows per write call (memory bound); see [Batch Processing](#batch-processing-and-insert-speed-pandas-and-polars) |
 | `incremental` | bool | false | Read target hashes, compare in engine, only write changed rows to staging |
 | `hash_column` | string | None | Pre-computed hash column for change detection (auto-detects `_hash_diff`) |
 | `change_detection_columns` | list | None | Columns to compute hash from (defaults to all non-key columns) |
@@ -402,14 +402,38 @@ merge_options:
 | `evolve` | Add new columns (if `add_columns: true`) |
 | `ignore` | Write only columns that exist in target table |
 
-### Batch Processing
+### Batch Processing and Insert Speed (Pandas and Polars)
 
-Chunk large DataFrames for memory efficiency:
+Three settings control how rows reach SQL Server. All Pandas and Polars writes to
+SQL Server use them: plain append and overwrite, merge first load, merge staging and
+enhanced overwrite.
 
 ```yaml
-merge_options:
-  batch_size: 10000   # Write 10k rows at a time to staging
+write:
+  connection: azure_sql
+  format: sql_server
+  table: sales.fact_orders
+  mode: merge
+  merge_keys: [order_id]
+  options:
+    insert_strategy: fast_executemany  # or multi_values (default)
+    chunksize: 10000                   # rows per INSERT statement or parameter array
+  merge_options:
+    batch_size: 500000                 # rows handed to the driver per write call
 ```
+
+| Setting | Where | Meaning |
+|---------|-------|---------|
+| `insert_strategy` | `write.options` | `multi_values` (default) sends multi-row `INSERT ... VALUES` statements. `fast_executemany` sends pyodbc parameter arrays and is usually several times faster. |
+| `chunksize` | `write.options` | With `multi_values`, an upper bound on rows per statement. Odibi lowers it to `min(1000, 2000 // columns)` so one statement stays under SQL Server's 2,100-parameter limit. With `fast_executemany`, the rows per parameter array (default 10,000); the parameter limit does not apply. |
+| `batch_size` | `merge_options` / `overwrite_options` | Slices the DataFrame before each write call to bound client memory. The first slice creates or replaces the staging table; later slices append. Spark uses it as the JDBC `batchsize`. |
+
+`batch_size` applies first, then `chunksize` inside each slice. On a local SQL Server
+2025 container with ODBC Driver 18, a 4.1-million-row, 10-column load took 97 s with
+`fast_executemany` against 631 s with `multi_values`. Both grew client memory by about
+650 MB, and a 50,000-row array was no faster than the default 10,000. With
+`fast_executemany` the driver cannot report affected rows, so Odibi logs and returns the
+rows submitted. `insert_strategy` is SQL Server only.
 
 ### Incremental Merge Optimization
 

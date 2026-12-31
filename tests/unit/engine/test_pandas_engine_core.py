@@ -453,6 +453,31 @@ class TestWriteSql:
         assert result["mode"] == "merge"
         assert result["inserted"] == 1
 
+    def test_write_sql_forwards_insert_options_to_every_path(self):
+        """write.options chunksize/insert_strategy reach plain writes and the merge writer."""
+        engine = PandasEngine()
+        conn = Mock()
+        conn.sql_dialect = "mssql"
+        df = pd.DataFrame({"id": [1]})
+        insert = {"chunksize": 5000, "insert_strategy": "fast_executemany"}
+
+        engine._write_sql(df, conn, "tbl", "append", dict(insert))
+        assert {k: conn.write_table.call_args[1][k] for k in insert} == insert
+
+        mock_module = Mock()
+        mock_module.SqlServerMergeWriter.return_value.merge_pandas.return_value = Mock(
+            inserted=1, updated=0, deleted=0, total_affected=1
+        )
+        with patch.dict("sys.modules", {"odibi.writers.sql_server_writer": mock_module}):
+            engine._write_sql(df, conn, "tbl", "merge", {"merge_keys": ["id"], **insert})
+        assert mock_module.SqlServerMergeWriter.call_args[1]["insert_options"] == insert
+
+    def test_write_sql_leaves_unset_insert_options_to_the_connection(self):
+        engine = PandasEngine()
+        conn = Mock()
+        engine._write_sql(pd.DataFrame({"a": [1]}), conn, "tbl", "append", {})
+        assert "chunksize" not in conn.write_table.call_args[1]
+
     def test_write_sql_merge_no_keys_raises(self):
         engine = PandasEngine()
         conn = Mock()

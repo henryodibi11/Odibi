@@ -3808,7 +3808,10 @@ class SqlServerMergeOptions(BaseModel):
     )
     batch_size: Optional[int] = Field(
         default=None,
-        description="Batch size for staging table writes (Phase 4). Chunks large DataFrames for memory efficiency.",
+        description=(
+            "Rows per write call for Pandas/Polars first-load and staging writes, and the Spark JDBC "
+            "batchsize. Bounds client memory; write.options.chunksize bounds each INSERT inside a call."
+        ),
     )
     primary_key_on_merge_keys: bool = Field(
         default=False,
@@ -4026,7 +4029,10 @@ class SqlServerOverwriteOptions(BaseModel):
     )
     batch_size: Optional[int] = Field(
         default=None,
-        description="Batch size for writes (Phase 4). Chunks large DataFrames for memory efficiency.",
+        description=(
+            "Rows per write call for Pandas/Polars overwrites, and the Spark JDBC batchsize. Bounds "
+            "client memory; write.options.chunksize bounds each INSERT inside a call."
+        ),
     )
     bulk_copy: bool = Field(
         default=False,

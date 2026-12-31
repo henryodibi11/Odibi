@@ -22,3 +22,17 @@ def is_sql_format(fmt: str) -> bool:
         True if the format is a SQL database type
     """
     return fmt in SQL_FORMATS
+
+
+def sql_insert_options(options: dict) -> dict:
+    """Return the ``write.options`` that control how rows are inserted into a SQL table.
+
+    ``chunksize`` bounds rows per INSERT statement (or per parameter array with
+    ``insert_strategy: fast_executemany``, SQL Server only). Unset keys are omitted so each
+    connection keeps its own default.
+    """
+    return {
+        key: options[key]
+        for key in ("chunksize", "insert_strategy")
+        if options.get(key) is not None
+    }

@@ -32,6 +32,11 @@ from odibi.utils.logging_context import get_logging_context
 _SQLSERVER_PARAMETER_BUDGET = 2000
 _SQLSERVER_MAX_ROWS_PER_STATEMENT = 1000
 
+# ``fast_executemany`` sends one parameterized single-row INSERT with an array of row values,
+# so the parameter limit does not apply; the batch only bounds the client-side array memory.
+INSERT_STRATEGIES = ("multi_values", "fast_executemany")
+_EXECUTEMANY_DEFAULT_ROWS = 10000
+
 
 def _effective_chunk_size(inserted_column_count: int, requested: Optional[int]) -> int:
     """Return the rows per statement that keep bound parameters inside the budget.
@@ -135,6 +140,7 @@ class AzureSQL(BaseConnection):
         self.timeout = timeout
         self.trust_server_certificate = trust_server_certificate
         self._engine = None
+        self._fast_executemany_engine = None
         self._cached_key = None  # For consistency with ADLS / parallel fetch
 
         ctx.debug(
@@ -358,9 +364,13 @@ class AzureSQL(BaseConnection):
             auth_mode=self.auth_mode,
         )
 
-    def get_engine(self) -> Any:
+    def get_engine(self, fast_executemany: bool = False) -> Any:
         """
         Get or create SQLAlchemy engine.
+
+        Args:
+            fast_executemany: Return a separate engine whose pyodbc cursors send
+                executemany parameters as arrays. The default engine is unchanged.
 
         Returns:
             SQLAlchemy engine instance
@@ -369,14 +379,15 @@ class AzureSQL(BaseConnection):
             ConnectionError: If connection fails or drivers missing
         """
         ctx = get_logging_context()
+        attribute = "_fast_executemany_engine" if fast_executemany else "_engine"
 
-        if self._engine is not None:
+        if getattr(self, attribute, None) is not None:
             ctx.debug(
                 "Using cached SQLAlchemy engine",
                 server=self.server,
                 database=self.database,
             )
-            return self._engine
+            return getattr(self, attribute)
 
         ctx.debug(
             "Creating SQLAlchemy engine",
@@ -416,15 +427,17 @@ class AzureSQL(BaseConnection):
             )
 
             # Create engine with connection pooling
-            self._engine = create_engine(
+            engine = create_engine(
                 connection_url,
                 pool_pre_ping=True,  # Verify connections before use
                 pool_recycle=3600,  # Recycle connections after 1 hour
                 echo=False,
+                **({"fast_executemany": True} if fast_executemany else {}),
             )
+            setattr(self, attribute, engine)
 
             # Test connection
-            with self._engine.connect():
+            with engine.connect():
                 pass
 
             ctx.info(
@@ -433,7 +446,7 @@ class AzureSQL(BaseConnection):
                 database=self.database,
             )
 
-            return self._engine
+            return engine
 
         except Exception as e:
             suggestions = self._get_error_suggestions(str(e))
@@ -549,7 +562,8 @@ class AzureSQL(BaseConnection):
         schema: Optional[str] = "dbo",
         if_exists: str = "replace",
         index: bool = False,
-        chunksize: Optional[int] = 1000,
+        chunksize: Optional[int] = None,
+        insert_strategy: str = "multi_values",
     ) -> int:
         """
         Write DataFrame to SQL table.
@@ -560,20 +574,38 @@ class AzureSQL(BaseConnection):
             schema: Schema name (default: dbo)
             if_exists: How to behave if table exists ('fail', 'replace', 'append')
             index: Whether to write DataFrame index as column
-            chunksize: Requested rows per statement (default: 1000). It is an upper bound:
-                the effective size is lowered so that one multi-row INSERT never binds
-                more parameters than SQL Server accepts, counting written index levels.
+            chunksize: Rows per batch. With ``multi_values`` it is an upper bound on rows per
+                multi-row INSERT, lowered so one statement never binds more parameters than
+                SQL Server accepts (default: the cap, at most 1000). With
+                ``fast_executemany`` it is the rows sent per parameter array (default: 10000).
+            insert_strategy: ``multi_values`` (default) sends multi-row ``INSERT ... VALUES``
+                statements. ``fast_executemany`` sends parameter arrays through pyodbc,
+                which is usually several times faster for large loads.
 
         Returns:
-            Number of rows written
+            Number of rows written. ``fast_executemany`` cannot report affected rows, so it
+            returns the number of rows submitted.
 
         Raises:
             ValueError: If the frame has no insertable columns, if chunksize is not
-                positive, or if the column count leaves no room for a single row.
+                positive, if the column count leaves no room for a single row, or if the
+                insert strategy is unknown.
             ConnectionError: If write fails
         """
-        inserted_column_count = len(df.columns) + (df.index.nlevels if index else 0)
-        effective_chunksize = _effective_chunk_size(inserted_column_count, chunksize)
+        if insert_strategy not in INSERT_STRATEGIES:
+            raise ValueError(
+                f"insert_strategy must be one of {', '.join(INSERT_STRATEGIES)} "
+                f"(got {insert_strategy!r})"
+            )
+        if insert_strategy == "fast_executemany":
+            if chunksize is not None and chunksize <= 0:
+                raise ValueError(f"chunksize must be a positive integer (got {chunksize})")
+            effective_chunksize = chunksize or _EXECUTEMANY_DEFAULT_ROWS
+            method = None
+        else:
+            inserted_column_count = len(df.columns) + (df.index.nlevels if index else 0)
+            effective_chunksize = _effective_chunk_size(inserted_column_count, chunksize)
+            method = "multi"
 
         ctx = get_logging_context()
         ctx.info(
@@ -584,12 +616,13 @@ class AzureSQL(BaseConnection):
             schema=schema,
             rows=len(df),
             if_exists=if_exists,
+            insert_strategy=insert_strategy,
             requested_chunksize=chunksize,
             effective_chunksize=effective_chunksize,
         )
 
         try:
-            engine = self.get_engine()
+            engine = self.get_engine(fast_executemany=method is None)
 
             rows_written = df.to_sql(
                 name=table_name,
@@ -598,16 +631,21 @@ class AzureSQL(BaseConnection):
                 if_exists=if_exists,
                 index=index,
                 chunksize=effective_chunksize,
-                method="multi",  # Use multi-row INSERT for better performance
+                method=method,
             )
 
-            result_rows = rows_written if rows_written is not None else len(df)
+            # pyodbc reports -1 per parameter array, so only multi_values counts are affected rows.
+            if method is None or rows_written is None or rows_written < 0:
+                result_rows, row_count_source = len(df), "rows_submitted"
+            else:
+                result_rows, row_count_source = rows_written, "rows_affected"
             ctx.info(
                 "Table write completed successfully",
                 server=self.server,
                 database=self.database,
                 table_name=table_name,
                 rows_written=result_rows,
+                row_count_source=row_count_source,
             )
             return result_rows
         except Exception as e:
@@ -1423,9 +1461,12 @@ class AzureSQL(BaseConnection):
             database=self.database,
         )
 
-        if self._engine:
-            self._engine.dispose()
-            self._engine = None
+        engines = [getattr(self, name, None) for name in ("_engine", "_fast_executemany_engine")]
+        self._engine = self._fast_executemany_engine = None
+        for engine in engines:
+            if engine:
+                engine.dispose()
+        if any(engines):
             ctx.info(
                 "AzureSQL connection closed",
                 server=self.server,

@@ -132,15 +132,52 @@ class SqlServerMergeWriter:
     - Both Spark and Pandas DataFrames
     """
 
-    def __init__(self, connection: Any):
+    def __init__(self, connection: Any, insert_options: Optional[Dict[str, Any]] = None):
         """
         Initialize the writer with a SQL Server connection.
 
         Args:
             connection: Connection object with execute_sql and get_spark_options methods
+            insert_options: ``chunksize`` and ``insert_strategy`` from ``write.options``,
+                forwarded to every Pandas/Polars ``write_table`` call this writer makes.
         """
         self.connection = connection
+        self.insert_options = dict(insert_options or {})
         self.ctx = get_logging_context()
+
+    def _write_frame(
+        self,
+        df: Any,
+        table_name: str,
+        schema: str,
+        if_exists: str,
+        batch_size: Optional[int] = None,
+    ) -> None:
+        """Write a Pandas frame in ``batch_size`` slices with the configured insert options.
+
+        ``batch_size`` bounds the rows handed to one ``write_table`` call; ``chunksize``
+        then bounds each INSERT statement or parameter array inside that call. The first
+        slice uses ``if_exists`` and later slices append.
+        """
+        if not batch_size or len(df) <= batch_size:
+            self.connection.write_table(
+                df=df,
+                table_name=table_name,
+                schema=schema,
+                if_exists=if_exists,
+                **self.insert_options,
+            )
+            return
+        for start in range(0, len(df), batch_size):
+            chunk = df.iloc[start : start + batch_size]
+            self.connection.write_table(
+                df=chunk,
+                table_name=table_name,
+                schema=schema,
+                if_exists=if_exists if start == 0 else "append",
+                **self.insert_options,
+            )
+            self.ctx.debug(f"Wrote batch {start // batch_size + 1}", rows=len(chunk))
 
     def get_staging_table_name(self, target_table: str, staging_schema: str) -> str:
         """
@@ -1855,12 +1892,7 @@ class SqlServerMergeWriter:
                 # First run optimization: direct INSERT instead of staging + MERGE
                 schema, table_name = self.parse_table_name(target_table)
                 row_count = len(df)
-                self.connection.write_table(
-                    df=df,
-                    table_name=table_name,
-                    schema=schema,
-                    if_exists="append",
-                )
+                self._write_frame(df, table_name, schema, "append", options.batch_size)
                 self.ctx.info(
                     "Initial data loaded directly (skipped MERGE)",
                     target_table=target_table,
@@ -1941,12 +1973,7 @@ class SqlServerMergeWriter:
         schema = schema.strip("[")
         table_name = table_name.strip("]")
 
-        self.connection.write_table(
-            df=df_to_write,
-            table_name=table_name,
-            schema=schema,
-            if_exists="replace",
-        )
+        self._write_frame(df_to_write, table_name, schema, "replace", options.batch_size)
 
         self.ctx.debug("Staging write completed (Pandas)", staging_table=staging_table)
 
@@ -2133,46 +2160,21 @@ class SqlServerMergeWriter:
         if strategy == SqlServerOverwriteStrategy.DROP_CREATE:
             if table_exists:
                 self.drop_table(target_table)
-            self.connection.write_table(
-                df=df,
-                table_name=table_name,
-                schema=schema,
-                if_exists="replace",
-            )
+            self._write_frame(df, table_name, schema, "replace", options.batch_size)
 
         elif strategy == SqlServerOverwriteStrategy.TRUNCATE_INSERT:
             if table_exists:
                 self.truncate_table(target_table)
-                self.connection.write_table(
-                    df=df,
-                    table_name=table_name,
-                    schema=schema,
-                    if_exists="append",
-                )
+                self._write_frame(df, table_name, schema, "append", options.batch_size)
             else:
-                self.connection.write_table(
-                    df=df,
-                    table_name=table_name,
-                    schema=schema,
-                    if_exists="replace",
-                )
+                self._write_frame(df, table_name, schema, "replace", options.batch_size)
 
         elif strategy == SqlServerOverwriteStrategy.DELETE_INSERT:
             if table_exists:
                 self.delete_from_table(target_table)
-                self.connection.write_table(
-                    df=df,
-                    table_name=table_name,
-                    schema=schema,
-                    if_exists="append",
-                )
+                self._write_frame(df, table_name, schema, "append", options.batch_size)
             else:
-                self.connection.write_table(
-                    df=df,
-                    table_name=table_name,
-                    schema=schema,
-                    if_exists="replace",
-                )
+                self._write_frame(df, table_name, schema, "replace", options.batch_size)
 
         row_count = len(df)
 
@@ -2312,26 +2314,9 @@ class SqlServerMergeWriter:
                     return MergeResult(inserted=0, updated=0, deleted=0)
 
         df_pandas = df_to_write.to_pandas()
-
-        batch_size = options.batch_size
-        if batch_size and len(df_pandas) > batch_size:
-            for i in range(0, len(df_pandas), batch_size):
-                chunk = df_pandas.iloc[i : i + batch_size]
-                if_exists = "replace" if i == 0 else "append"
-                self.connection.write_table(
-                    df=chunk,
-                    table_name=staging_table_name,
-                    schema=staging_schema,
-                    if_exists=if_exists,
-                )
-                self.ctx.debug(f"Wrote batch {i // batch_size + 1}", rows=len(chunk))
-        else:
-            self.connection.write_table(
-                df=df_pandas,
-                table_name=staging_table_name,
-                schema=staging_schema,
-                if_exists="replace",
-            )
+        self._write_frame(
+            df_pandas, staging_table_name, staging_schema, "replace", options.batch_size
+        )
 
         self.ctx.debug("Staging write completed (Polars)", staging_table=staging_table)
 
@@ -2428,77 +2413,21 @@ class SqlServerMergeWriter:
         if strategy == SqlServerOverwriteStrategy.DROP_CREATE:
             if table_exists:
                 self.drop_table(target_table)
-            if batch_size and len(df_pandas) > batch_size:
-                for i in range(0, len(df_pandas), batch_size):
-                    chunk = df_pandas.iloc[i : i + batch_size]
-                    if_exists = "replace" if i == 0 else "append"
-                    self.connection.write_table(
-                        df=chunk,
-                        table_name=table_name,
-                        schema=schema,
-                        if_exists=if_exists,
-                    )
-            else:
-                self.connection.write_table(
-                    df=df_pandas,
-                    table_name=table_name,
-                    schema=schema,
-                    if_exists="replace",
-                )
+            self._write_frame(df_pandas, table_name, schema, "replace", batch_size)
 
         elif strategy == SqlServerOverwriteStrategy.TRUNCATE_INSERT:
             if table_exists:
                 self.truncate_table(target_table)
-                if batch_size and len(df_pandas) > batch_size:
-                    for i in range(0, len(df_pandas), batch_size):
-                        chunk = df_pandas.iloc[i : i + batch_size]
-                        self.connection.write_table(
-                            df=chunk,
-                            table_name=table_name,
-                            schema=schema,
-                            if_exists="append",
-                        )
-                else:
-                    self.connection.write_table(
-                        df=df_pandas,
-                        table_name=table_name,
-                        schema=schema,
-                        if_exists="append",
-                    )
+                self._write_frame(df_pandas, table_name, schema, "append", batch_size)
             else:
-                self.connection.write_table(
-                    df=df_pandas,
-                    table_name=table_name,
-                    schema=schema,
-                    if_exists="replace",
-                )
+                self._write_frame(df_pandas, table_name, schema, "replace", batch_size)
 
         elif strategy == SqlServerOverwriteStrategy.DELETE_INSERT:
             if table_exists:
                 self.delete_from_table(target_table)
-                if batch_size and len(df_pandas) > batch_size:
-                    for i in range(0, len(df_pandas), batch_size):
-                        chunk = df_pandas.iloc[i : i + batch_size]
-                        self.connection.write_table(
-                            df=chunk,
-                            table_name=table_name,
-                            schema=schema,
-                            if_exists="append",
-                        )
-                else:
-                    self.connection.write_table(
-                        df=df_pandas,
-                        table_name=table_name,
-                        schema=schema,
-                        if_exists="append",
-                    )
+                self._write_frame(df_pandas, table_name, schema, "append", batch_size)
             else:
-                self.connection.write_table(
-                    df=df_pandas,
-                    table_name=table_name,
-                    schema=schema,
-                    if_exists="replace",
-                )
+                self._write_frame(df_pandas, table_name, schema, "replace", batch_size)
 
         row_count = len(df)
 
