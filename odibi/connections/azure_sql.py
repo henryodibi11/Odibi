@@ -26,6 +26,45 @@ from odibi.utils.error_suggestions import get_suggestions_for_connection
 from odibi.utils.logging import logger
 from odibi.utils.logging_context import get_logging_context
 
+# SQL Server rejects a statement with more than 2100 bound parameters. A multi-row INSERT
+# binds ``rows x inserted_column_count`` parameters, so the row batch size is capped with a
+# conservative budget and a ceiling that preserves the previous default for narrow tables.
+_SQLSERVER_PARAMETER_BUDGET = 2000
+_SQLSERVER_MAX_ROWS_PER_STATEMENT = 1000
+
+
+def _effective_chunk_size(inserted_column_count: int, requested: Optional[int]) -> int:
+    """Return the rows per statement that keep bound parameters inside the budget.
+
+    Args:
+        inserted_column_count: Columns this write inserts, including written index levels.
+        requested: The caller's ``chunksize``; ``None`` means "use the safety cap".
+
+    Returns:
+        The safety cap when ``requested`` is ``None``, otherwise the smaller of the
+        requested value and the cap.
+
+    Raises:
+        ValueError: If the frame has no insertable columns, if ``requested`` is not
+            positive, or if the column count leaves no room for a single row.
+    """
+    if inserted_column_count <= 0:
+        raise ValueError(
+            "write_table needs at least one inserted column; the frame has no columns to write"
+        )
+    if requested is not None and requested <= 0:
+        raise ValueError(f"chunksize must be a positive integer (got {requested})")
+    cap = min(
+        _SQLSERVER_MAX_ROWS_PER_STATEMENT,
+        _SQLSERVER_PARAMETER_BUDGET // inserted_column_count,
+    )
+    if cap <= 0:
+        raise ValueError(
+            f"inserted_column_count={inserted_column_count} exceeds the SQL Server "
+            f"parameter budget of {_SQLSERVER_PARAMETER_BUDGET}, so no rows can be batched"
+        )
+    return cap if requested is None else min(requested, cap)
+
 
 class AzureSQL(BaseConnection):
     """
@@ -521,14 +560,21 @@ class AzureSQL(BaseConnection):
             schema: Schema name (default: dbo)
             if_exists: How to behave if table exists ('fail', 'replace', 'append')
             index: Whether to write DataFrame index as column
-            chunksize: Number of rows to write in each batch (default: 1000)
+            chunksize: Requested rows per statement (default: 1000). It is an upper bound:
+                the effective size is lowered so that one multi-row INSERT never binds
+                more parameters than SQL Server accepts, counting written index levels.
 
         Returns:
             Number of rows written
 
         Raises:
+            ValueError: If the frame has no insertable columns, if chunksize is not
+                positive, or if the column count leaves no room for a single row.
             ConnectionError: If write fails
         """
+        inserted_column_count = len(df.columns) + (df.index.nlevels if index else 0)
+        effective_chunksize = _effective_chunk_size(inserted_column_count, chunksize)
+
         ctx = get_logging_context()
         ctx.info(
             "Writing DataFrame to table",
@@ -538,7 +584,8 @@ class AzureSQL(BaseConnection):
             schema=schema,
             rows=len(df),
             if_exists=if_exists,
-            chunksize=chunksize,
+            requested_chunksize=chunksize,
+            effective_chunksize=effective_chunksize,
         )
 
         try:
@@ -550,7 +597,7 @@ class AzureSQL(BaseConnection):
                 schema=schema,
                 if_exists=if_exists,
                 index=index,
-                chunksize=chunksize,
+                chunksize=effective_chunksize,
                 method="multi",  # Use multi-row INSERT for better performance
             )
 
