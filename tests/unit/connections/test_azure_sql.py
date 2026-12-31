@@ -662,6 +662,128 @@ class TestWriteTable:
                 conn.write_table(df, "users")
 
 
+class TestEffectiveChunksize:
+    """Effective multi-row batch size (issue 402 phase 1).
+
+    A multi-row INSERT sends ``chunksize x inserted_column_count`` bound parameters,
+    so the effective chunk size must keep that product inside SQL Server's budget.
+    """
+
+    @staticmethod
+    def _wide_frame(columns: int, rows: int = 4) -> pd.DataFrame:
+        """Build a frame with exactly ``columns`` columns."""
+        return pd.DataFrame({f"c{index}": list(range(rows)) for index in range(columns)})
+
+    @staticmethod
+    def _connection() -> AzureSQL:
+        conn = AzureSQL(server="test.database.windows.net", database="testdb")
+        conn._engine = Mock()
+        return conn
+
+    def _capture_chunksize(self, df: pd.DataFrame, **kwargs) -> int:
+        """Return the chunksize write_table passes to df.to_sql."""
+        conn = self._connection()
+        with patch.object(df, "to_sql", return_value=len(df)) as mock_to_sql:
+            conn.write_table(df, "users", **kwargs)
+        return mock_to_sql.call_args[1]["chunksize"]
+
+    def test_default_chunksize_caps_twelve_columns_at_166(self):
+        """A 12-column frame may send at most 166 rows per statement."""
+        assert self._capture_chunksize(self._wide_frame(12)) == 166
+
+    def test_default_chunksize_caps_seventy_three_columns_at_27(self):
+        """A 73-column frame may send at most 27 rows per statement."""
+        assert self._capture_chunksize(self._wide_frame(73)) == 27
+
+    def test_none_chunksize_uses_the_cap(self):
+        """chunksize=None means "use the safety cap"."""
+        assert self._capture_chunksize(self._wide_frame(12), chunksize=None) == 166
+
+    def test_explicit_smaller_chunksize_is_preserved(self):
+        """An explicit chunksize below the cap is passed through unchanged."""
+        assert self._capture_chunksize(self._wide_frame(12), chunksize=150) == 150
+
+    def test_explicit_larger_chunksize_is_lowered_to_the_cap(self):
+        """An explicit chunksize above the cap is lowered to the cap."""
+        assert self._capture_chunksize(self._wide_frame(12), chunksize=5000) == 166
+
+    def test_narrow_frame_keeps_the_previous_default(self):
+        """Two columns stay inside the budget at the previous default of 1000."""
+        assert self._capture_chunksize(self._wide_frame(2)) == 1000
+
+    def test_one_column_frame_with_large_chunksize_uses_the_ceiling(self):
+        """A 1-column frame with chunksize=5000 still sends 1000 rows per statement.
+
+        One column allows 2000 rows inside the parameter budget, so the 1000-row
+        ceiling -- not the budget -- is what lowers the requested 5000.
+        """
+        assert self._capture_chunksize(self._wide_frame(1), chunksize=5000) == 1000
+
+    def test_written_index_levels_count_toward_the_cap(self):
+        """index=True inserts the index level, so it counts as a column."""
+        df = self._wide_frame(12)
+        df.index = pd.RangeIndex(len(df), name="idx")
+        assert self._capture_chunksize(df, index=True) == 153
+
+    def test_multiindex_levels_count_toward_the_cap(self):
+        """A two-level MultiIndex inserts two columns."""
+        df = self._wide_frame(12)
+        df.index = pd.MultiIndex.from_arrays([range(len(df)), range(len(df))], names=["a", "b"])
+        assert self._capture_chunksize(df, index=True) == 142
+
+    def test_zero_inserted_columns_fails_before_any_write(self):
+        """A frame with no insertable columns fails clearly and never calls to_sql."""
+        conn = self._connection()
+        df = pd.DataFrame()
+        with patch.object(df, "to_sql") as mock_to_sql:
+            with pytest.raises(ValueError, match="no columns"):
+                conn.write_table(df, "users")
+        mock_to_sql.assert_not_called()
+
+    @pytest.mark.parametrize("bad_chunksize", [0, -5])
+    def test_non_positive_chunksize_fails_before_any_write(self, bad_chunksize):
+        """chunksize must be positive; zero and negatives fail clearly."""
+        conn = self._connection()
+        df = pd.DataFrame({"id": [1]})
+        with patch.object(df, "to_sql") as mock_to_sql:
+            with pytest.raises(ValueError, match="chunksize"):
+                conn.write_table(df, "users", chunksize=bad_chunksize)
+        mock_to_sql.assert_not_called()
+
+    def test_impossible_cap_fails_before_any_write(self):
+        """A frame wider than the parameter budget cannot be batched at all."""
+        conn = self._connection()
+        df = self._wide_frame(2001, rows=1)
+        with patch.object(df, "to_sql") as mock_to_sql:
+            with pytest.raises(ValueError, match="2000"):
+                conn.write_table(df, "users", chunksize=1)
+        mock_to_sql.assert_not_called()
+
+    def test_write_logs_both_chunk_sizes_and_nothing_else(self):
+        """The write log records the two sizes and no data or credential values."""
+        conn = self._connection()
+        df = self._wide_frame(12)
+        ctx = MagicMock()
+        with (
+            patch("odibi.connections.azure_sql.get_logging_context", return_value=ctx),
+            patch.object(df, "to_sql", return_value=len(df)),
+        ):
+            conn.write_table(df, "users", chunksize=5000)
+        first_call = ctx.info.call_args_list[0]
+        assert first_call.kwargs["requested_chunksize"] == 5000
+        assert first_call.kwargs["effective_chunksize"] == 166
+        assert set(first_call.kwargs) == {
+            "server",
+            "database",
+            "table_name",
+            "schema",
+            "rows",
+            "if_exists",
+            "requested_chunksize",
+            "effective_chunksize",
+        }
+
+
 class TestExecute:
     """Tests for execute and execute_sql methods."""
 
