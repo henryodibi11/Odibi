@@ -3813,6 +3813,24 @@ class SqlServerMergeOptions(BaseModel):
             "batchsize. Bounds client memory; write.options.chunksize bounds each INSERT inside a call."
         ),
     )
+    column_types: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "SQL Server types for columns of tables this write creates (Pandas/Polars), e.g. "
+            "{period: VARCHAR(10), value: DECIMAL(18,4), _ingested_at: DATETIME2(6)}. Validated "
+            "before writing; unlisted text defaults to NVARCHAR(MAX) and timestamps to DATETIME2. "
+            "Existing tables keep their definitions."
+        ),
+    )
+
+    @field_validator("column_types")
+    @classmethod
+    def _check_column_types(cls, value):
+        from odibi.writers.sql_server_types import parse_column_types
+
+        parse_column_types(value)
+        return value
+
     primary_key_on_merge_keys: bool = Field(
         default=False,
         description="Create a clustered primary key on merge_keys when auto-creating table. Enforces uniqueness.",
@@ -4032,6 +4050,32 @@ class SqlServerOverwriteOptions(BaseModel):
         description=(
             "Rows per write call for Pandas/Polars overwrites, and the Spark JDBC batchsize. Bounds "
             "client memory; write.options.chunksize bounds each INSERT inside a call."
+        ),
+    )
+    column_types: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "SQL Server types for columns of tables this write creates (Pandas/Polars), e.g. "
+            "{period: VARCHAR(10), value: DECIMAL(18,4), _ingested_at: DATETIME2(6)}. Validated "
+            "before writing; unlisted text defaults to NVARCHAR(MAX) and timestamps to DATETIME2. "
+            "Existing tables keep their definitions."
+        ),
+    )
+
+    @field_validator("column_types")
+    @classmethod
+    def _check_column_types(cls, value):
+        from odibi.writers.sql_server_types import parse_column_types
+
+        parse_column_types(value)
+        return value
+
+    transactional: bool = Field(
+        default=True,
+        description=(
+            "Run truncate_insert/delete_insert on an existing table in one transaction, so a "
+            "failed load rolls back to the previous rows (Pandas/Polars). Large reloads hold "
+            "locks and transaction log until commit; set false to clear and load separately."
         ),
     )
     bulk_copy: bool = Field(

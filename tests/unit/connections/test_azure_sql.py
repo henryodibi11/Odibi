@@ -625,6 +625,7 @@ class TestWriteTable:
                 index=False,
                 chunksize=1000,
                 method="multi",
+                dtype=None,
             )
 
     def test_write_table_with_custom_chunksize(self):

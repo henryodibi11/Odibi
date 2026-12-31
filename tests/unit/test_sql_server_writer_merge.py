@@ -338,11 +338,21 @@ class TestOverwritePandas:
 
         assert result.rows_written == 3
         assert result.strategy == "truncate_insert"
-        truncate_calls = [c for c in mock_conn.execute_sql.call_args_list if "TRUNCATE" in str(c)]
-        assert len(truncate_calls) >= 1
+        # The clear and the insert share one transaction connection.
+        transaction = mock_conn.transaction.return_value.__enter__.return_value
+        transaction.exec_driver_sql.assert_called_once_with("TRUNCATE TABLE [dbo].[orders]")
         mock_conn.write_table.assert_called_once()
         kw = mock_conn.write_table.call_args
         assert kw[1]["if_exists"] == "append"
+        assert kw[1]["connection"] is transaction
+
+    def test_non_transactional_truncate_keeps_separate_statements(self, writer, mock_conn):
+        mock_conn.execute_sql.return_value = [(1,)]  # table exists
+        options = SqlServerOverwriteOptions(transactional=False)
+        writer.overwrite_pandas(self._make_df(), "dbo.orders", options)
+        mock_conn.transaction.assert_not_called()
+        assert any("TRUNCATE" in str(c) for c in mock_conn.execute_sql.call_args_list)
+        assert "connection" not in mock_conn.write_table.call_args[1]
 
     def test_drop_recreate_existing_table(self, writer, mock_conn):
         mock_conn.execute_sql.return_value = [(1,)]  # table exists

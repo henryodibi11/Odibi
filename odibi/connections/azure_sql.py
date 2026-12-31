@@ -5,8 +5,9 @@ Azure SQL Database Connection
 Provides connectivity to Azure SQL databases with authentication support.
 """
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 import pandas as pd
 
@@ -36,6 +37,14 @@ _SQLSERVER_MAX_ROWS_PER_STATEMENT = 1000
 # so the parameter limit does not apply; the batch only bounds the client-side array memory.
 INSERT_STRATEGIES = ("multi_values", "fast_executemany")
 _EXECUTEMANY_DEFAULT_ROWS = 10000
+
+
+def _check_insert_strategy(insert_strategy: str) -> None:
+    if insert_strategy not in INSERT_STRATEGIES:
+        raise ValueError(
+            f"insert_strategy must be one of {', '.join(INSERT_STRATEGIES)} "
+            f"(got {insert_strategy!r})"
+        )
 
 
 def _effective_chunk_size(inserted_column_count: int, requested: Optional[int]) -> int:
@@ -555,6 +564,20 @@ class AzureSQL(BaseConnection):
         """
         return self.read_sql(query, params)
 
+    @contextmanager
+    def transaction(self, insert_strategy: str = "multi_values") -> Iterator[Any]:
+        """Open one connection and transaction for several statements and writes.
+
+        Pass the yielded connection to :meth:`write_table` and run statements with
+        ``connection.exec_driver_sql``. Everything commits together when the block exits
+        normally and rolls back if it raises. ``insert_strategy`` picks the engine, because
+        ``fast_executemany`` is a property of the engine's cursors.
+        """
+        _check_insert_strategy(insert_strategy)
+        engine = self.get_engine(fast_executemany=insert_strategy == "fast_executemany")
+        with engine.begin() as connection:
+            yield connection
+
     def write_table(
         self,
         df: pd.DataFrame,
@@ -564,6 +587,8 @@ class AzureSQL(BaseConnection):
         index: bool = False,
         chunksize: Optional[int] = None,
         insert_strategy: str = "multi_values",
+        dtype: Optional[Dict[str, Any]] = None,
+        connection: Optional[Any] = None,
     ) -> int:
         """
         Write DataFrame to SQL table.
@@ -581,6 +606,9 @@ class AzureSQL(BaseConnection):
             insert_strategy: ``multi_values`` (default) sends multi-row ``INSERT ... VALUES``
                 statements. ``fast_executemany`` sends parameter arrays through pyodbc,
                 which is usually several times faster for large loads.
+            dtype: Optional SQLAlchemy column types used when this call creates the table.
+            connection: An open connection from :meth:`transaction`. The write then joins
+                that transaction instead of committing on its own.
 
         Returns:
             Number of rows written. ``fast_executemany`` cannot report affected rows, so it
@@ -592,11 +620,7 @@ class AzureSQL(BaseConnection):
                 insert strategy is unknown.
             ConnectionError: If write fails
         """
-        if insert_strategy not in INSERT_STRATEGIES:
-            raise ValueError(
-                f"insert_strategy must be one of {', '.join(INSERT_STRATEGIES)} "
-                f"(got {insert_strategy!r})"
-            )
+        _check_insert_strategy(insert_strategy)
         if insert_strategy == "fast_executemany":
             if chunksize is not None and chunksize <= 0:
                 raise ValueError(f"chunksize must be a positive integer (got {chunksize})")
@@ -622,16 +646,17 @@ class AzureSQL(BaseConnection):
         )
 
         try:
-            engine = self.get_engine(fast_executemany=method is None)
+            con = connection or self.get_engine(fast_executemany=method is None)
 
             rows_written = df.to_sql(
                 name=table_name,
-                con=engine,
+                con=con,
                 schema=schema,
                 if_exists=if_exists,
                 index=index,
                 chunksize=effective_chunksize,
                 method=method,
+                dtype=dtype,
             )
 
             # pyodbc reports -1 per parameter array, so only multi_values counts are affected rows.
