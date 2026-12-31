@@ -711,6 +711,14 @@ class TestEffectiveChunksize:
         """Two columns stay inside the budget at the previous default of 1000."""
         assert self._capture_chunksize(self._wide_frame(2)) == 1000
 
+    def test_one_column_frame_with_large_chunksize_uses_the_ceiling(self):
+        """A 1-column frame with chunksize=5000 still sends 1000 rows per statement.
+
+        One column allows 2000 rows inside the parameter budget, so the 1000-row
+        ceiling -- not the budget -- is what lowers the requested 5000.
+        """
+        assert self._capture_chunksize(self._wide_frame(1), chunksize=5000) == 1000
+
     def test_written_index_levels_count_toward_the_cap(self):
         """index=True inserts the index level, so it counts as a column."""
         df = self._wide_frame(12)
@@ -720,9 +728,7 @@ class TestEffectiveChunksize:
     def test_multiindex_levels_count_toward_the_cap(self):
         """A two-level MultiIndex inserts two columns."""
         df = self._wide_frame(12)
-        df.index = pd.MultiIndex.from_arrays(
-            [range(len(df)), range(len(df))], names=["a", "b"]
-        )
+        df.index = pd.MultiIndex.from_arrays([range(len(df)), range(len(df))], names=["a", "b"])
         assert self._capture_chunksize(df, index=True) == 142
 
     def test_zero_inserted_columns_fails_before_any_write(self):

@@ -101,14 +101,10 @@ def test_first_load_merge_batches_and_is_idempotent():
 
         first = writer.merge_pandas(frame.copy(), TARGET_TABLE, MERGE_KEYS, options)
         assert first.inserted == len(frame)
-        assert conn.read_sql(f"SELECT COUNT(*) AS n FROM {TARGET_TABLE}").iloc[0, 0] == len(
-            frame
-        )
+        assert conn.read_sql(f"SELECT COUNT(*) AS n FROM {TARGET_TABLE}").iloc[0, 0] == len(frame)
 
         writer.merge_pandas(frame.copy(), TARGET_TABLE, MERGE_KEYS, options)
-        assert conn.read_sql(f"SELECT COUNT(*) AS n FROM {TARGET_TABLE}").iloc[0, 0] == len(
-            frame
-        )
+        assert conn.read_sql(f"SELECT COUNT(*) AS n FROM {TARGET_TABLE}").iloc[0, 0] == len(frame)
         stored = conn.read_sql(
             f"SELECT period, series, value FROM {TARGET_TABLE} ORDER BY period, series"
         )
