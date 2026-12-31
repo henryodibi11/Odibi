@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.22.0] — 2026-12-31
+
+SQL Server writes from Pandas and Polars are safer and faster (#402).
+
+### Added
+
+- `write.options.insert_strategy: fast_executemany` sends rows as ODBC parameter arrays, in batches of `chunksize` rows (default 10,000). On a 4.1M-row load it took 97 s against 631 s for the default `multi_values`, which stays the default.
+- `column_types` on SQL Server merge and overwrite options declares exact types, such as `VARCHAR(20)`, `DECIMAL(18,4)` or `DATETIME2(3)`, for tables Odibi creates. Types are validated before any write, and existing tables are never altered.
+- `transactional` on SQL Server overwrite options (default `true`): `truncate_insert` and `delete_insert` clear and reload the table in one transaction, so a failed reload leaves the previous rows in place. `drop_create` and first-time creation are not atomic.
+
+### Changed
+
+- Staging tables and tables created by overwrite use `NVARCHAR(MAX)` for text and `DATETIME2(7)` for timestamps instead of pandas' inferred types, so Unicode and microseconds survive. Key columns are sized from the data within SQL Server's index-key limit, and Odibi raises a clear error when a key is too wide.
+- `chunksize` and `insert_strategy` now apply to every SQL Server write path: standard writes, merge first loads, merge staging and enhanced overwrite.
+
+### Fixed
+
+- Multi-row inserts stay under SQL Server's 2,100-parameter limit: a 12-column frame now inserts at most 166 rows per statement. Wide merge first loads previously failed with ODBC error `07002`.
+- Merge results report the real inserted and updated counts. They were always 0 on a real SQL Server.
+
 ## [3.21.0] — 2026-12-22
 
 ### Added
