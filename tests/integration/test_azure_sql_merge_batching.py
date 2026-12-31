@@ -1,4 +1,4 @@
-"""Real SQL Server regression for the merge first-load batching fix (issue 402 phase 1).
+"""Real SQL Server regressions for issue 402: batching, insert strategies, types and refresh.
 
 The test runs only when the local lab connection variables are present; otherwise the
 collected item is skipped, so no CI job contacts a server. Run it with:
@@ -14,7 +14,11 @@ import os
 import pandas as pd
 import pytest
 
-from odibi.config import SqlServerMergeOptions
+from odibi.config import (
+    SqlServerMergeOptions,
+    SqlServerOverwriteOptions,
+    SqlServerOverwriteStrategy,
+)
 from odibi.connections.azure_sql import AzureSQL
 from odibi.writers.sql_server_writer import SqlServerMergeWriter
 
@@ -135,4 +139,156 @@ def test_wide_frame_with_nulls_round_trips(insert_strategy):
         conn.execute_sql(
             f"IF OBJECT_ID('dbo.{WIDE_TABLE}') IS NOT NULL DROP TABLE dbo.{WIDE_TABLE}"
         )
+        conn.close()
+
+
+TYPED_TABLE = "dbo.odibi_issue402_typed"
+TYPES = {
+    "period": "VARCHAR(10)",
+    "code": "VARCHAR(5)",
+    "name": "NVARCHAR(40)",
+    "value": "DECIMAL(18,4)",
+    "ts": "DATETIME2(6)",
+}
+
+
+def _typed_frame() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "period": ["2024-01", "2024-01", "2024-02"],
+            "code": ["00123", "00045", "00123"],
+            "name": ["Zürich – 東京", "Ñandú", "plain"],
+            "value": [1234.5678, None, -0.0001],
+            "measure": [1.5, None, 3.25],
+            "ts": pd.to_datetime(
+                [
+                    "2026-12-30 12:00:00.123456",
+                    "2026-12-30 12:00:00.000001",
+                    "2026-12-31 23:59:59.999999",
+                ]
+            ),
+        }
+    )
+
+
+def _drop(conn: AzureSQL, *tables: str) -> None:
+    for table in tables:
+        conn.execute_sql(f"IF OBJECT_ID('{table}') IS NOT NULL DROP TABLE {table}")
+
+
+def test_declared_types_keys_and_values_survive_create_update_and_insert():
+    conn = _connection()
+    writer = SqlServerMergeWriter(conn, insert_options={"insert_strategy": "fast_executemany"})
+    options = SqlServerMergeOptions(
+        auto_create_table=True,
+        primary_key_on_merge_keys=True,
+        staging_schema="dbo",
+        column_types=TYPES,
+    )
+    first = _typed_frame()
+    try:
+        _drop(conn, TYPED_TABLE, TYPED_TABLE + "_staging")
+        writer.merge_pandas(first.copy(), TYPED_TABLE, ["period", "code"], options)
+        columns = conn.read_sql(
+            "SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH AS len, NUMERIC_PRECISION AS p, "
+            "NUMERIC_SCALE AS s, DATETIME_PRECISION AS dp, IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS "
+            "WHERE TABLE_NAME = 'odibi_issue402_typed'"
+        ).set_index("COLUMN_NAME")
+        assert (columns.loc["period", "DATA_TYPE"], columns.loc["period", "len"]) == ("varchar", 10)
+        assert (columns.loc["name", "DATA_TYPE"], columns.loc["name", "len"]) == ("nvarchar", 40)
+        assert (columns.loc["value", "p"], columns.loc["value", "s"]) == (18, 4)
+        assert (columns.loc["ts", "DATA_TYPE"], columns.loc["ts", "dp"]) == ("datetime2", 6)
+        assert columns.loc["code", "IS_NULLABLE"] == "NO"
+        keys = conn.read_sql(
+            "SELECT COUNT(*) AS n FROM sys.key_constraints WHERE type = 'PK' "
+            "AND parent_object_id = OBJECT_ID('dbo.odibi_issue402_typed')"
+        )
+        assert keys.n[0] == 1
+
+        second = first.copy()
+        second.loc[1, "value"] = 9.5
+        second = pd.concat([second, first.iloc[[0]].assign(period="2024-03")], ignore_index=True)
+        result = writer.merge_pandas(second.copy(), TYPED_TABLE, ["period", "code"], options)
+        assert (result.inserted, result.updated) == (1, 3)
+
+        stored = conn.read_sql(f"SELECT * FROM {TYPED_TABLE} ORDER BY period, code").reset_index(
+            drop=True
+        )
+        expected = second.sort_values(["period", "code"]).reset_index(drop=True)
+        assert stored["code"].tolist() == expected["code"].tolist()
+        assert stored["name"].tolist() == expected["name"].tolist()
+        assert stored["value"].astype(float).tolist() == expected["value"].tolist()
+        assert stored["measure"].isna().tolist() == expected["measure"].isna().tolist()
+        assert pd.to_datetime(stored["ts"]).tolist() == expected["ts"].tolist()
+    finally:
+        _drop(conn, TYPED_TABLE, TYPED_TABLE + "_staging")
+        conn.close()
+
+
+def test_failed_merge_leaves_the_target_unchanged():
+    conn = _connection()
+    writer = SqlServerMergeWriter(conn)
+    options = SqlServerMergeOptions(
+        auto_create_table=True,
+        primary_key_on_merge_keys=True,
+        staging_schema="dbo",
+        column_types={"period": "VARCHAR(10)", "code": "VARCHAR(5)", "amount": "INT"},
+    )
+    good = pd.DataFrame({"period": ["2024-01", "2024-02"], "code": ["a", "b"], "amount": [1, 2]})
+    bad = pd.DataFrame(
+        {"period": ["2024-01", "2024-03"], "code": ["a", "c"], "amount": [10, "not a number"]}
+    )
+    try:
+        _drop(conn, TYPED_TABLE, TYPED_TABLE + "_staging")
+        writer.merge_pandas(good, TYPED_TABLE, ["period", "code"], options)
+        with pytest.raises(Exception):
+            writer.merge_pandas(bad, TYPED_TABLE, ["period", "code"], options)
+        stored = conn.read_sql(f"SELECT period, code, amount FROM {TYPED_TABLE} ORDER BY period")
+        pd.testing.assert_frame_equal(stored, good, check_dtype=False)
+    finally:
+        _drop(conn, TYPED_TABLE, TYPED_TABLE + "_staging")
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "strategy, insert_strategy",
+    [
+        (SqlServerOverwriteStrategy.TRUNCATE_INSERT, "multi_values"),
+        (SqlServerOverwriteStrategy.TRUNCATE_INSERT, "fast_executemany"),
+        (SqlServerOverwriteStrategy.DELETE_INSERT, "multi_values"),
+        (SqlServerOverwriteStrategy.DELETE_INSERT, "fast_executemany"),
+    ],
+)
+def test_failed_refresh_rolls_back_to_the_previous_rows_and_constraints(strategy, insert_strategy):
+    """The duplicate key sits in a later batch, so earlier batches insert before the failure."""
+    conn = _connection()
+    writer = SqlServerMergeWriter(
+        conn, insert_options={"insert_strategy": insert_strategy, "chunksize": 2}
+    )
+    original = pd.DataFrame({"id": [1, 2, 3], "v": ["a", "b", "c"]})
+    reload = pd.DataFrame({"id": [10, 11, 12, 13, 13], "v": ["n"] * 5})
+    try:
+        _drop(conn, TYPED_TABLE)
+        conn.execute_sql(
+            f"CREATE TABLE {TYPED_TABLE} (id INT NOT NULL PRIMARY KEY, v NVARCHAR(10))"
+        )
+        conn.write_table(original, "odibi_issue402_typed", schema="dbo", if_exists="append")
+        with pytest.raises(Exception):
+            writer.overwrite_pandas(
+                reload, TYPED_TABLE, SqlServerOverwriteOptions(strategy=strategy, batch_size=2)
+            )
+        stored = conn.read_sql(f"SELECT id, v FROM {TYPED_TABLE} ORDER BY id")
+        pd.testing.assert_frame_equal(stored, original, check_dtype=False)
+        keys = conn.read_sql(
+            "SELECT COUNT(*) AS n FROM sys.key_constraints WHERE type = 'PK' "
+            "AND parent_object_id = OBJECT_ID('dbo.odibi_issue402_typed')"
+        )
+        assert keys.n[0] == 1
+
+        writer.overwrite_pandas(
+            reload.iloc[:4], TYPED_TABLE, SqlServerOverwriteOptions(strategy=strategy)
+        )
+        assert conn.read_sql(f"SELECT COUNT(*) AS n FROM {TYPED_TABLE}").n[0] == 4
+    finally:
+        _drop(conn, TYPED_TABLE)
         conn.close()

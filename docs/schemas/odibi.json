@@ -4148,6 +4148,22 @@
           "description": "Rows per write call for Pandas/Polars first-load and staging writes, and the Spark JDBC batchsize. Bounds client memory; write.options.chunksize bounds each INSERT inside a call.",
           "title": "Batch Size"
         },
+        "column_types": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "SQL Server types for columns of tables this write creates (Pandas/Polars), e.g. {period: VARCHAR(10), value: DECIMAL(18,4), _ingested_at: DATETIME2(6)}. Validated before writing; unlisted text defaults to NVARCHAR(MAX) and timestamps to DATETIME2. Existing tables keep their definitions.",
+          "title": "Column Types"
+        },
         "primary_key_on_merge_keys": {
           "default": false,
           "description": "Create a clustered primary key on merge_keys when auto-creating table. Enforces uniqueness.",
@@ -4371,6 +4387,28 @@
           "default": null,
           "description": "Rows per write call for Pandas/Polars overwrites, and the Spark JDBC batchsize. Bounds client memory; write.options.chunksize bounds each INSERT inside a call.",
           "title": "Batch Size"
+        },
+        "column_types": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "SQL Server types for columns of tables this write creates (Pandas/Polars), e.g. {period: VARCHAR(10), value: DECIMAL(18,4), _ingested_at: DATETIME2(6)}. Validated before writing; unlisted text defaults to NVARCHAR(MAX) and timestamps to DATETIME2. Existing tables keep their definitions.",
+          "title": "Column Types"
+        },
+        "transactional": {
+          "default": true,
+          "description": "Run truncate_insert/delete_insert on an existing table in one transaction, so a failed load rolls back to the previous rows (Pandas/Polars). Large reloads hold locks and transaction log until commit; set false to clear and load separately.",
+          "title": "Transactional",
+          "type": "boolean"
         },
         "bulk_copy": {
           "default": false,

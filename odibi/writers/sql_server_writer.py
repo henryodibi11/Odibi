@@ -19,6 +19,13 @@ from odibi.config import (
 )
 from odibi.utils.logging_context import get_logging_context
 from odibi.utils.spark_cache import safe_cache, safe_unpersist
+from odibi.writers.sql_server_types import (
+    CLUSTERED_KEY_BYTES,
+    NONCLUSTERED_KEY_BYTES,
+    SqlServerType,
+    parse_column_types,
+    parse_sql_server_type,
+)
 
 # Type mapping for schema inference
 POLARS_TO_SQL_TYPE_MAP: Dict[str, str] = {
@@ -152,20 +159,28 @@ class SqlServerMergeWriter:
         schema: str,
         if_exists: str,
         batch_size: Optional[int] = None,
+        dtype: Optional[Dict[str, Any]] = None,
+        connection: Optional[Any] = None,
     ) -> None:
         """Write a Pandas frame in ``batch_size`` slices with the configured insert options.
 
         ``batch_size`` bounds the rows handed to one ``write_table`` call; ``chunksize``
         then bounds each INSERT statement or parameter array inside that call. The first
-        slice uses ``if_exists`` and later slices append.
+        slice uses ``if_exists`` and later slices append. ``dtype`` types the columns of a
+        table this write creates; ``connection`` joins an open transaction.
         """
+        extra = dict(self.insert_options)
+        if dtype:
+            extra["dtype"] = dtype
+        if connection is not None:
+            extra["connection"] = connection
         if not batch_size or len(df) <= batch_size:
             self.connection.write_table(
                 df=df,
                 table_name=table_name,
                 schema=schema,
                 if_exists=if_exists,
-                **self.insert_options,
+                **extra,
             )
             return
         for start in range(0, len(df), batch_size):
@@ -175,9 +190,54 @@ class SqlServerMergeWriter:
                 table_name=table_name,
                 schema=schema,
                 if_exists=if_exists if start == 0 else "append",
-                **self.insert_options,
+                **extra,
             )
             self.ctx.debug(f"Wrote batch {start // batch_size + 1}", rows=len(chunk))
+
+    @staticmethod
+    def _declared_types(options: Any, columns: List[str]) -> Dict[str, SqlServerType]:
+        """Parse ``options.column_types`` and require every named column to exist."""
+        declared = parse_column_types(getattr(options, "column_types", None))
+        unknown = sorted(set(declared) - set(columns))
+        if unknown:
+            raise ValueError(
+                f"column_types names columns that are not in the DataFrame: {', '.join(unknown)}"
+            )
+        return declared
+
+    @staticmethod
+    def _creation_dtype(df: Any, declared: Dict[str, SqlServerType]) -> Dict[str, Any]:
+        """SQLAlchemy types for a table that ``to_sql`` creates (staging or replace).
+
+        Declared types win. Text defaults to NVARCHAR(MAX) instead of VARCHAR(MAX), so
+        Unicode survives, and naive timestamps to DATETIME2(7) instead of DATETIME, so
+        microseconds survive. Other columns keep the Pandas defaults.
+        """
+        import pandas as pd
+
+        dtype = {}
+        for column in df.columns:
+            if column in declared:
+                dtype[column] = declared[column].sqlalchemy_type()
+            elif pd.api.types.is_object_dtype(df[column]) or pd.api.types.is_string_dtype(
+                df[column]
+            ):
+                dtype[column] = parse_sql_server_type("NVARCHAR(MAX)").sqlalchemy_type()
+            elif pd.api.types.is_datetime64_dtype(df[column]):
+                dtype[column] = parse_sql_server_type("DATETIME2(7)").sqlalchemy_type()
+        return dtype
+
+    @staticmethod
+    def _observed_lengths(df: Any, columns: List[str]) -> Dict[str, int]:
+        """Longest text value per column of a Pandas frame, for sizing key columns."""
+        lengths = {}
+        for column in columns:
+            if column in df.columns and (
+                df[column].dtype == object or str(df[column].dtype).startswith("string")
+            ):
+                values = df[column].dropna().astype(str)
+                lengths[column] = int(values.str.len().max()) if len(values) else 0
+        return lengths
 
     def get_staging_table_name(self, target_table: str, staging_schema: str) -> str:
         """
@@ -930,6 +990,7 @@ class SqlServerMergeWriter:
         df: Any,
         table: str,
         audit_cols: Optional[SqlServerAuditColsConfig] = None,
+        column_types: Optional[Dict[str, SqlServerType]] = None,
     ) -> None:
         """
         Create a SQL Server table from Pandas DataFrame schema.
@@ -943,7 +1004,8 @@ class SqlServerMergeWriter:
         columns = []
         existing_cols = set()
         for col_name, dtype in df.dtypes.items():
-            sql_type = self.infer_sql_type_pandas(dtype)
+            declared = (column_types or {}).get(col_name)
+            sql_type = declared.ddl if declared else self.infer_sql_type_pandas(dtype)
             escaped_col = self.escape_column(col_name)
             columns.append(f"{escaped_col} {sql_type} NULL")
             existing_cols.add(col_name)
@@ -968,6 +1030,7 @@ class SqlServerMergeWriter:
         df: Any,
         table: str,
         audit_cols: Optional[SqlServerAuditColsConfig] = None,
+        column_types: Optional[Dict[str, SqlServerType]] = None,
     ) -> None:
         """
         Create a SQL Server table from Polars DataFrame schema.
@@ -992,7 +1055,8 @@ class SqlServerMergeWriter:
         columns = []
         existing_cols = set()
         for col_name, dtype in df_schema.items():
-            sql_type = self.infer_sql_type_polars(dtype)
+            declared = (column_types or {}).get(col_name)
+            sql_type = declared.ddl if declared else self.infer_sql_type_polars(dtype)
             escaped_col = self.escape_column(col_name)
             columns.append(f"{escaped_col} {sql_type} NULL")
             existing_cols.add(col_name)
@@ -1024,50 +1088,79 @@ class SqlServerMergeWriter:
             self.ctx.info("Adding column to table", table=table, column=col_name)
             self.connection.execute_sql(sql)
 
-    def _fix_max_columns_for_indexing(self, table: str, columns: List[str]) -> None:
+    def _fix_max_columns_for_indexing(
+        self,
+        table: str,
+        columns: List[str],
+        clustered: bool = True,
+        observed_lengths: Optional[Dict[str, int]] = None,
+    ) -> None:
         """
-        Convert MAX columns to sized types for indexing compatibility.
+        Size MAX key columns so the whole key fits SQL Server's index-key limit.
 
-        SQL Server cannot use nvarchar(MAX), varchar(MAX), or varbinary(MAX)
-        columns in primary keys or indexes. This method converts them to
-        sized equivalents (e.g., nvarchar(450) - max size for indexed columns).
+        SQL Server cannot index nvarchar(MAX), varchar(MAX) or varbinary(MAX), and a key
+        may use at most 900 bytes (clustered) or 1700 bytes (nonclustered). Fixed-width
+        key columns, including declared ``column_types``, use their own width. The bytes
+        left are shared equally among the MAX columns, so a two-column text key gets
+        NVARCHAR(225) each under a clustered key instead of NVARCHAR(450) each.
 
         Args:
             table: Table name
             columns: Columns that will be used in index/primary key
+            clustered: True for a clustered primary key (900 bytes), False for 1700
+            observed_lengths: Longest value per text column. A value longer than its
+                share fails here, before the ALTER would truncate or reject it.
+
+        Raises:
+            ValueError: If the key cannot fit the limit or the data is longer than the
+                size the key allows. Declare narrower ``column_types`` to fix it.
         """
+        budget = CLUSTERED_KEY_BYTES if clustered else NONCLUSTERED_KEY_BYTES
         escaped_table = self.get_escaped_table_name(table)
         existing_cols = self.get_table_columns(table)
         # Build case-insensitive lookup
         existing_cols_lower = {k.lower(): v for k, v in existing_cols.items()}
 
+        fixed_bytes, max_columns = 0, []
         for col in columns:
             col_type = existing_cols_lower.get(col.lower(), "")
-            col_type_upper = col_type.upper()
+            try:
+                parsed = parse_sql_server_type(col_type)
+            except ValueError:
+                continue  # Unknown type (e.g. XML): leave it to SQL Server to report
+            if parsed.is_max:
+                max_columns.append((col, col_type, parsed))
+            else:
+                fixed_bytes += parsed.key_bytes
 
-            # Check if it's a MAX type that needs conversion
-            if "(MAX)" in col_type_upper:
-                # SQL Server max key length is 900 bytes for clustered index
-                # nvarchar uses 2 bytes per char, so max is 450 chars
-                if "NVARCHAR" in col_type_upper or "NCHAR" in col_type_upper:
-                    new_type = "NVARCHAR(450)"
-                elif "VARCHAR" in col_type_upper or "CHAR" in col_type_upper:
-                    new_type = "VARCHAR(900)"
-                elif "VARBINARY" in col_type_upper or "BINARY" in col_type_upper:
-                    new_type = "VARBINARY(900)"
-                else:
-                    continue  # Unknown MAX type, skip
+        share = (budget - fixed_bytes) // len(max_columns) if max_columns else 0
+        if fixed_bytes > budget or (max_columns and share < 2):
+            raise ValueError(
+                f"Index key on {table} ({', '.join(columns)}) cannot fit SQL Server's {budget}-byte "
+                f"limit: fixed-width columns already use {fixed_bytes} bytes. Declare narrower "
+                "column_types for the key columns."
+            )
 
-                escaped_col = self.escape_column(col)
-                alter_sql = f"ALTER TABLE {escaped_table} ALTER COLUMN {escaped_col} {new_type}"
-                self.ctx.info(
-                    "Converting MAX column to sized type for indexing",
-                    table=table,
-                    column=col,
-                    old_type=col_type,
-                    new_type=new_type,
+        for col, col_type, parsed in max_columns:
+            width = share // 2 if parsed.name.startswith("N") else share
+            new_type = f"{parsed.name}({width})"
+            longest = (observed_lengths or {}).get(col, 0)
+            if longest > width:
+                raise ValueError(
+                    f"Key column '{col}' has values up to {longest} characters, but the "
+                    f"{budget}-byte key limit leaves room for {new_type}. Declare column_types "
+                    "for the key columns so they fit, or use fewer key columns."
                 )
-                self.connection.execute_sql(alter_sql)
+            escaped_col = self.escape_column(col)
+            alter_sql = f"ALTER TABLE {escaped_table} ALTER COLUMN {escaped_col} {new_type}"
+            self.ctx.info(
+                "Converting MAX column to sized type for indexing",
+                table=table,
+                column=col,
+                old_type=col_type,
+                new_type=new_type,
+            )
+            self.connection.execute_sql(alter_sql)
 
     def create_primary_key(self, table: str, columns: List[str]) -> None:
         """
@@ -1262,7 +1355,7 @@ class SqlServerMergeWriter:
     def delete_from_table(self, table: str) -> int:
         """Delete all rows from a table and return count."""
         escaped = self.get_escaped_table_name(table)
-        sql = f"DELETE FROM {escaped}; SELECT @@ROWCOUNT AS deleted_count;"
+        sql = f"SET NOCOUNT ON; DELETE FROM {escaped}; SELECT @@ROWCOUNT AS deleted_count;"
         self.ctx.debug("Deleting from table", table=table)
         result = self.connection.execute_sql(sql)
         # Result is now a list of rows (fetchall already called in AzureSQL.execute)
@@ -1335,7 +1428,10 @@ class SqlServerMergeWriter:
 
         target_escaped = self.get_escaped_table_name(target_table)
 
+        # NOCOUNT stops the MERGE row-count message from arriving as the first result,
+        # which pyodbc would return instead of the counts row.
         sql_parts = [
+            "SET NOCOUNT ON;",
             "DECLARE @MergeActions TABLE (action NVARCHAR(10));",
             "",
             f"MERGE {target_escaped} AS target",
@@ -1868,6 +1964,7 @@ class SqlServerMergeWriter:
             MergeResult with counts
         """
         options = options or SqlServerMergeOptions()
+        declared = self._declared_types(options, list(df.columns))
 
         schema, _ = self.parse_table_name(target_table)
         if options.auto_create_schema:
@@ -1880,10 +1977,17 @@ class SqlServerMergeWriter:
                     "Auto-creating target table and loading initial data (Pandas)",
                     target_table=target_table,
                 )
-                self.create_table_from_pandas(df, target_table, audit_cols=options.audit_cols)
+                self.create_table_from_pandas(
+                    df, target_table, audit_cols=options.audit_cols, column_types=declared
+                )
                 if options.primary_key_on_merge_keys or options.index_on_merge_keys:
                     # Fix MAX columns in merge keys - SQL Server can't index MAX types
-                    self._fix_max_columns_for_indexing(target_table, merge_keys)
+                    self._fix_max_columns_for_indexing(
+                        target_table,
+                        merge_keys,
+                        clustered=options.primary_key_on_merge_keys,
+                        observed_lengths=self._observed_lengths(df, merge_keys),
+                    )
                 if options.primary_key_on_merge_keys:
                     self.create_primary_key(target_table, merge_keys)
                 elif options.index_on_merge_keys:
@@ -1973,7 +2077,14 @@ class SqlServerMergeWriter:
         schema = schema.strip("[")
         table_name = table_name.strip("]")
 
-        self._write_frame(df_to_write, table_name, schema, "replace", options.batch_size)
+        self._write_frame(
+            df_to_write,
+            table_name,
+            schema,
+            "replace",
+            options.batch_size,
+            dtype=self._creation_dtype(df_to_write, declared),
+        )
 
         self.ctx.debug("Staging write completed (Pandas)", staging_table=staging_table)
 
@@ -2123,6 +2234,56 @@ class SqlServerMergeWriter:
 
         return OverwriteResult(rows_written=row_count, strategy=strategy.value)
 
+    def _replace_contents(
+        self,
+        df: Any,
+        target_table: str,
+        table_exists: bool,
+        options: SqlServerOverwriteOptions,
+        declared: Dict[str, SqlServerType],
+    ) -> None:
+        """Replace a table's rows with a Pandas frame according to the overwrite strategy.
+
+        truncate_insert and delete_insert on an existing table run the clear and every
+        insert on one connection in one transaction when ``options.transactional`` is set,
+        so a failed load rolls back to the previous rows with the table definition,
+        indexes and constraints intact. drop_create and the first creation of a missing
+        table are not atomic: SQL Server cannot keep the old table while ``to_sql``
+        recreates it.
+        """
+        schema, table_name = self.parse_table_name(target_table)
+        strategy = options.strategy
+        if strategy == SqlServerOverwriteStrategy.DROP_CREATE or not table_exists:
+            if table_exists:
+                self.drop_table(target_table)
+            self._write_frame(
+                df,
+                table_name,
+                schema,
+                "replace",
+                options.batch_size,
+                dtype=self._creation_dtype(df, declared),
+            )
+            return
+        truncate = strategy == SqlServerOverwriteStrategy.TRUNCATE_INSERT
+        if not options.transactional:
+            if truncate:
+                self.truncate_table(target_table)
+            else:
+                self.delete_from_table(target_table)
+            self._write_frame(df, table_name, schema, "append", options.batch_size)
+            return
+        escaped = self.get_escaped_table_name(target_table)
+        insert_strategy = self.insert_options.get("insert_strategy", "multi_values")
+        with self.connection.transaction(insert_strategy) as connection:
+            connection.exec_driver_sql(
+                f"TRUNCATE TABLE {escaped}" if truncate else f"DELETE FROM {escaped}"
+            )
+            self._write_frame(
+                df, table_name, schema, "append", options.batch_size, connection=connection
+            )
+        self.ctx.debug("Replaced table contents in one transaction", table=target_table)
+
     def overwrite_pandas(
         self,
         df: Any,
@@ -2156,25 +2317,8 @@ class SqlServerMergeWriter:
         )
 
         table_exists = self.check_table_exists(target_table)
-
-        if strategy == SqlServerOverwriteStrategy.DROP_CREATE:
-            if table_exists:
-                self.drop_table(target_table)
-            self._write_frame(df, table_name, schema, "replace", options.batch_size)
-
-        elif strategy == SqlServerOverwriteStrategy.TRUNCATE_INSERT:
-            if table_exists:
-                self.truncate_table(target_table)
-                self._write_frame(df, table_name, schema, "append", options.batch_size)
-            else:
-                self._write_frame(df, table_name, schema, "replace", options.batch_size)
-
-        elif strategy == SqlServerOverwriteStrategy.DELETE_INSERT:
-            if table_exists:
-                self.delete_from_table(target_table)
-                self._write_frame(df, table_name, schema, "append", options.batch_size)
-            else:
-                self._write_frame(df, table_name, schema, "replace", options.batch_size)
+        declared = self._declared_types(options, list(df.columns))
+        self._replace_contents(df, target_table, table_exists, options, declared)
 
         row_count = len(df)
 
@@ -2215,6 +2359,7 @@ class SqlServerMergeWriter:
 
         if isinstance(df, pl.LazyFrame):
             df = df.collect()
+        declared = self._declared_types(options, list(df.columns))
 
         schema, _ = self.parse_table_name(target_table)
         if options.auto_create_schema:
@@ -2223,10 +2368,19 @@ class SqlServerMergeWriter:
         table_exists = self.check_table_exists(target_table)
         if not table_exists:
             if options.auto_create_table:
-                self.create_table_from_polars(df, target_table, audit_cols=options.audit_cols)
+                self.create_table_from_polars(
+                    df, target_table, audit_cols=options.audit_cols, column_types=declared
+                )
                 if options.primary_key_on_merge_keys or options.index_on_merge_keys:
                     # Fix MAX columns in merge keys - SQL Server can't index MAX types
-                    self._fix_max_columns_for_indexing(target_table, merge_keys)
+                    self._fix_max_columns_for_indexing(
+                        target_table,
+                        merge_keys,
+                        clustered=options.primary_key_on_merge_keys,
+                        observed_lengths=self._observed_lengths(
+                            df.select(merge_keys).to_pandas(), merge_keys
+                        ),
+                    )
                 if options.primary_key_on_merge_keys:
                     self.create_primary_key(target_table, merge_keys)
                 elif options.index_on_merge_keys:
@@ -2315,7 +2469,12 @@ class SqlServerMergeWriter:
 
         df_pandas = df_to_write.to_pandas()
         self._write_frame(
-            df_pandas, staging_table_name, staging_schema, "replace", options.batch_size
+            df_pandas,
+            staging_table_name,
+            staging_schema,
+            "replace",
+            options.batch_size,
+            dtype=self._creation_dtype(df_pandas, declared),
         )
 
         self.ctx.debug("Staging write completed (Polars)", staging_table=staging_table)
@@ -2394,9 +2553,10 @@ class SqlServerMergeWriter:
         )
 
         table_exists = self.check_table_exists(target_table)
+        declared = self._declared_types(options, list(df.columns))
 
         if options.auto_create_table and not table_exists:
-            self.create_table_from_polars(df, target_table)
+            self.create_table_from_polars(df, target_table, column_types=declared)
             table_exists = True
 
         if options.schema_evolution and table_exists:
@@ -2408,26 +2568,7 @@ class SqlServerMergeWriter:
             df_to_write = df
 
         df_pandas = df_to_write.to_pandas()
-
-        batch_size = options.batch_size
-        if strategy == SqlServerOverwriteStrategy.DROP_CREATE:
-            if table_exists:
-                self.drop_table(target_table)
-            self._write_frame(df_pandas, table_name, schema, "replace", batch_size)
-
-        elif strategy == SqlServerOverwriteStrategy.TRUNCATE_INSERT:
-            if table_exists:
-                self.truncate_table(target_table)
-                self._write_frame(df_pandas, table_name, schema, "append", batch_size)
-            else:
-                self._write_frame(df_pandas, table_name, schema, "replace", batch_size)
-
-        elif strategy == SqlServerOverwriteStrategy.DELETE_INSERT:
-            if table_exists:
-                self.delete_from_table(target_table)
-                self._write_frame(df_pandas, table_name, schema, "append", batch_size)
-            else:
-                self._write_frame(df_pandas, table_name, schema, "replace", batch_size)
+        self._replace_contents(df_pandas, target_table, table_exists, options, declared)
 
         row_count = len(df)
 

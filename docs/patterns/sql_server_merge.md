@@ -435,6 +435,44 @@ write:
 `fast_executemany` the driver cannot report affected rows, so Odibi logs and returns the
 rows submitted. `insert_strategy` is SQL Server only.
 
+### Column Types (Pandas and Polars)
+
+Odibi infers column types when it creates a table. Text becomes `NVARCHAR(MAX)` and
+timestamps `DATETIME2(7)`, so Unicode and microseconds survive, including in staging
+tables. Declare `column_types` to get bounded strings, exact decimals or a chosen
+timestamp precision:
+
+```yaml
+merge_options:
+  auto_create_table: true
+  primary_key_on_merge_keys: true
+  column_types:
+    period: VARCHAR(10)
+    series: VARCHAR(40)
+    value: DECIMAL(18,4)
+    _ingested_at: DATETIME2(6)
+```
+
+Supported types: `NVARCHAR(n|MAX)`, `VARCHAR(n|MAX)`, `NCHAR(n)`, `CHAR(n)`,
+`VARBINARY(n|MAX)`, `BINARY(n)`, `DECIMAL(p,s)`, `NUMERIC(p,s)`, `DATETIME2(p)`,
+`DATETIMEOFFSET(p)`, `TIME(p)`, `DATE`, `BIT`, `TINYINT`, `SMALLINT`, `INT`, `BIGINT`,
+`REAL`, `FLOAT` and `UNIQUEIDENTIFIER`. Odibi checks every entry when it loads the
+config, and it refuses unknown types, out-of-range sizes, extra SQL and names that are
+not DataFrame columns before writing anything. `column_types` applies only when Odibi
+creates the table, staging included. An existing target keeps its columns, indexes and
+constraints.
+
+### Indexable Merge Keys
+
+SQL Server cannot index `MAX` columns, and an index key may use at most 900 bytes
+(clustered primary key) or 1,700 bytes (nonclustered index). When
+`primary_key_on_merge_keys` or `index_on_merge_keys` creates a key, fixed-width key
+columns keep their size. The remaining bytes are split equally among inferred `MAX`
+text keys. Two text keys under a primary key become `NVARCHAR(225)` each. If the data
+already holds a longer value, or declared key types exceed the limit, the write stops
+with an error that names the column. Declare `column_types` for the keys instead.
+Odibi never truncates a key to make it fit.
+
 ### Incremental Merge Optimization
 
 **What is incremental merge?**
@@ -536,6 +574,15 @@ write:
 | `truncate_insert` | TRUNCATE TABLE then INSERT | Fast, needs TRUNCATE permission |
 | `drop_create` | DROP TABLE, CREATE, INSERT | Schema refresh |
 | `delete_insert` | DELETE FROM then INSERT | Limited permissions |
+
+For Pandas and Polars, `truncate_insert` and `delete_insert` on an existing table run
+the clear and every insert in one transaction on one connection (`transactional: true`,
+the default). If the load fails, SQL Server rolls back to the previous rows, and the
+table's columns, indexes and constraints stay as they were. Until it commits, a large
+reload holds its locks and transaction log. Set `transactional: false` to clear and
+load in separate statements. `drop_create` and the first creation of a missing table
+are not atomic. A failed MERGE leaves the target unchanged, because MERGE is a single
+statement. The staging table is replaced on the next run.
 
 ---
 
