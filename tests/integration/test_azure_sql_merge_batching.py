@@ -38,6 +38,7 @@ pytestmark = [
 
 TARGET_TABLE = "dbo.odibi_issue402_merge_batching"
 STAGING_TABLE = "dbo.odibi_issue402_merge_batching_staging"
+WIDE_TABLE = "odibi_issue402_wide"
 MERGE_KEYS = ["period", "series"]
 
 
@@ -80,10 +81,11 @@ def _drop_scratch_tables(conn: AzureSQL) -> None:
         conn.execute_sql(f"IF OBJECT_ID('{table}') IS NOT NULL DROP TABLE {table}")
 
 
-def test_first_load_merge_batches_and_is_idempotent():
+@pytest.mark.parametrize("insert_strategy", ["multi_values", "fast_executemany"])
+def test_first_load_merge_batches_and_is_idempotent(insert_strategy):
     """A 12-column first load above the old 1000-row default succeeds and is idempotent."""
     conn = _connection()
-    writer = SqlServerMergeWriter(conn)
+    writer = SqlServerMergeWriter(conn, insert_options={"insert_strategy": insert_strategy})
     options = SqlServerMergeOptions(
         auto_create_table=True,
         primary_key_on_merge_keys=True,
@@ -111,4 +113,26 @@ def test_first_load_merge_batches_and_is_idempotent():
         pd.testing.assert_frame_equal(stored.reset_index(drop=True), expected)
     finally:
         _drop_scratch_tables(conn)
+        conn.close()
+
+
+@pytest.mark.parametrize("insert_strategy", ["multi_values", "fast_executemany"])
+def test_wide_frame_with_nulls_round_trips(insert_strategy):
+    """73 columns cap multi_values at 27 rows per statement; both strategies keep every value."""
+    conn = _connection()
+    rows = 3000
+    frame = pd.DataFrame({"row_id": range(rows)})
+    for column in range(72):
+        frame[f"c{column}"] = [None if row % 7 == 0 else float(row * column) for row in range(rows)]
+    try:
+        written = conn.write_table(
+            frame, WIDE_TABLE, schema="dbo", if_exists="replace", insert_strategy=insert_strategy
+        )
+        stored = conn.read_sql(f"SELECT * FROM dbo.{WIDE_TABLE} ORDER BY row_id")
+        assert written == rows
+        pd.testing.assert_frame_equal(stored, frame, check_dtype=False)
+    finally:
+        conn.execute_sql(
+            f"IF OBJECT_ID('dbo.{WIDE_TABLE}') IS NOT NULL DROP TABLE dbo.{WIDE_TABLE}"
+        )
         conn.close()

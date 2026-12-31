@@ -16,7 +16,7 @@ try:
 except ImportError:
     pa = None
 
-from odibi.connections.sql_utils import is_sql_format
+from odibi.connections.sql_utils import is_sql_format, sql_insert_options
 from odibi.context import Context
 from odibi.engine.base import Engine
 from odibi.enums import EngineType
@@ -437,7 +437,7 @@ class PolarsEngine(Engine):
 
             from odibi.writers.sql_server_writer import SqlServerMergeWriter
 
-            writer = SqlServerMergeWriter(connection)
+            writer = SqlServerMergeWriter(connection, insert_options=sql_insert_options(options))
             ctx.debug(
                 "Executing SQL Server MERGE (Polars)",
                 target=table,
@@ -477,7 +477,7 @@ class PolarsEngine(Engine):
             from odibi.writers.sql_server_writer import SqlServerMergeWriter
 
             overwrite_options = options.get("overwrite_options")
-            writer = SqlServerMergeWriter(connection)
+            writer = SqlServerMergeWriter(connection, insert_options=sql_insert_options(options))
 
             ctx.debug(
                 "Executing SQL Server enhanced overwrite (Polars)",
@@ -524,14 +524,12 @@ class PolarsEngine(Engine):
             if_exists = "fail"
 
         df_pandas = df.to_pandas()
-        chunksize = options.get("chunksize", 1000)
-
         connection.write_table(
             df=df_pandas,
             table_name=table_name,
             schema=schema,
             if_exists=if_exists,
-            chunksize=chunksize,
+            **sql_insert_options(options),
         )
         return None
 

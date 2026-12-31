@@ -1025,6 +1025,28 @@ class TestMergePandas:
         assert isinstance(result, MergeResult)
         conn.write_table.assert_called_once()
 
+    def test_staging_slices_replace_then_append_with_insert_options(self):
+        """Merge staging honours batch_size in Pandas, as it already did in Polars."""
+        conn = create_mock_connection()
+        conn.execute_sql.side_effect = [
+            [(1,)],  # check_table_exists
+            [],  # check_schema_exists for staging
+            [],  # create staging schema
+            [],  # truncate_staging
+            [{"inserted": 3, "updated": 0, "deleted": 0}],  # execute_merge
+        ]
+        writer = SqlServerMergeWriter(conn, insert_options={"chunksize": 100})
+        df = create_sample_pandas_df()
+
+        writer.merge_pandas(df, "dbo.orders", ["id"], SqlServerMergeOptions(batch_size=2))
+
+        calls = conn.write_table.call_args_list
+        assert [(len(c.kwargs["df"]), c.kwargs["if_exists"]) for c in calls] == [
+            (2, "replace"),
+            (1, "append"),
+        ]
+        assert all(c.kwargs["chunksize"] == 100 for c in calls)
+
     def test_raises_when_table_not_exists_and_no_auto_create(self):
         """Should raise error when table doesn't exist and auto_create is False."""
         conn = create_mock_connection()
@@ -1096,6 +1118,25 @@ class TestOverwritePandas:
         result = writer.overwrite_pandas(df, "dbo.orders", options)
 
         assert result.strategy == "delete_insert"
+
+    def test_insert_options_and_batch_size_reach_every_slice(self):
+        """batch_size slices the frame; each slice carries write.options insert settings."""
+        conn = create_mock_connection()
+        conn.execute_sql.side_effect = [
+            [(1,)],  # check_table_exists
+            [],  # truncate_table
+        ]
+        insert = {"insert_strategy": "fast_executemany", "chunksize": 5000}
+        writer = SqlServerMergeWriter(conn, insert_options=insert)
+        df = pd.DataFrame({"id": range(5), "v": range(5)})
+
+        writer.overwrite_pandas(df, "dbo.orders", SqlServerOverwriteOptions(batch_size=2))
+
+        calls = conn.write_table.call_args_list
+        assert [len(c.kwargs["df"]) for c in calls] == [2, 2, 1]
+        assert [c.kwargs["if_exists"] for c in calls] == ["append"] * 3
+        assert all(c.kwargs["insert_strategy"] == "fast_executemany" for c in calls)
+        assert all(c.kwargs["chunksize"] == 5000 for c in calls)
 
     def test_auto_creates_schema(self):
         """Should auto-create schema when configured."""

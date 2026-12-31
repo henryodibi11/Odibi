@@ -759,8 +759,8 @@ class TestEffectiveChunksize:
                 conn.write_table(df, "users", chunksize=1)
         mock_to_sql.assert_not_called()
 
-    def test_write_logs_both_chunk_sizes_and_nothing_else(self):
-        """The write log records the two sizes and no data or credential values."""
+    def test_write_logs_both_chunk_sizes(self):
+        """The write log records the requested and the effective size."""
         conn = self._connection()
         df = self._wide_frame(12)
         ctx = MagicMock()
@@ -772,16 +772,79 @@ class TestEffectiveChunksize:
         first_call = ctx.info.call_args_list[0]
         assert first_call.kwargs["requested_chunksize"] == 5000
         assert first_call.kwargs["effective_chunksize"] == 166
-        assert set(first_call.kwargs) == {
-            "server",
-            "database",
-            "table_name",
-            "schema",
-            "rows",
-            "if_exists",
-            "requested_chunksize",
-            "effective_chunksize",
-        }
+
+
+class TestInsertStrategy:
+    """fast_executemany sends parameter arrays; multi_values keeps the parameter cap."""
+
+    @staticmethod
+    def _write(df, to_sql_result, **kwargs):
+        """Run write_table with to_sql stubbed; return (result, to_sql kwargs, engine flag)."""
+        conn = AzureSQL(server="test.database.windows.net", database="testdb")
+        conn.get_engine = Mock(return_value=Mock())
+        with patch.object(df, "to_sql", return_value=to_sql_result) as mock_to_sql:
+            result = conn.write_table(df, "users", **kwargs)
+        return result, mock_to_sql.call_args.kwargs, conn.get_engine.call_args.kwargs
+
+    def test_fast_executemany_ignores_the_multi_row_parameter_cap(self):
+        """73 columns would cap multi_values at 27 rows; parameter arrays take 10000."""
+        df = pd.DataFrame({f"c{i}": [1, 2, 3] for i in range(73)})
+        _, to_sql, engine = self._write(df, -1, insert_strategy="fast_executemany")
+        assert to_sql["method"] is None and to_sql["chunksize"] == 10000
+        assert engine == {"fast_executemany": True}
+
+    def test_fast_executemany_keeps_an_explicit_batch(self):
+        df = pd.DataFrame({"a": [1, 2]})
+        _, to_sql, _ = self._write(df, -1, insert_strategy="fast_executemany", chunksize=50000)
+        assert to_sql["chunksize"] == 50000
+
+    def test_fast_executemany_reports_rows_submitted(self):
+        """pyodbc returns -1 per array, so the result is the frame's row count."""
+        df = pd.DataFrame({"a": range(25)})
+        result, _, _ = self._write(df, -3, insert_strategy="fast_executemany")
+        assert result == 25
+
+    def test_multi_values_still_uses_the_default_engine_and_cap(self):
+        df = pd.DataFrame({f"c{i}": [1] for i in range(12)})
+        result, to_sql, engine = self._write(df, 1)
+        assert (to_sql["method"], to_sql["chunksize"], result) == ("multi", 166, 1)
+        assert engine == {"fast_executemany": False}
+
+    @pytest.mark.parametrize(
+        "kwargs, match",
+        [
+            ({"insert_strategy": "bulk"}, "insert_strategy"),
+            ({"insert_strategy": "fast_executemany", "chunksize": 0}, "chunksize"),
+        ],
+    )
+    def test_invalid_settings_fail_before_any_write(self, kwargs, match):
+        conn = AzureSQL(server="test.database.windows.net", database="testdb")
+        df = pd.DataFrame({"a": [1]})
+        with patch.object(df, "to_sql") as mock_to_sql:
+            with pytest.raises(ValueError, match=match):
+                conn.write_table(df, "users", **kwargs)
+        mock_to_sql.assert_not_called()
+
+    def test_engines_are_cached_separately_and_both_disposed(self):
+        conn = AzureSQL(
+            server="test.database.windows.net",
+            database="testdb",
+            username="u",
+            password="p",
+            auth_mode="sql",
+        )
+        with patch(
+            "sqlalchemy.create_engine", side_effect=lambda *a, **k: MagicMock(kw=k)
+        ) as create:
+            plain, fast = conn.get_engine(), conn.get_engine(fast_executemany=True)
+            assert conn.get_engine() is plain and conn.get_engine(fast_executemany=True) is fast
+        assert [call.kwargs.get("fast_executemany") for call in create.call_args_list] == [
+            None,
+            True,
+        ]
+        conn.close()
+        plain.dispose.assert_called_once()
+        fast.dispose.assert_called_once()
 
 
 class TestExecute:

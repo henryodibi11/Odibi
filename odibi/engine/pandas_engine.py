@@ -20,7 +20,7 @@ from odibi.context import Context, PandasContext
 from odibi.engine.base import Engine
 from odibi.enums import EngineType
 from odibi.exceptions import TransformError
-from odibi.connections.sql_utils import is_sql_format
+from odibi.connections.sql_utils import is_sql_format, sql_insert_options
 from odibi.utils.artifacts import safe_identity
 from odibi.utils.logging_context import get_logging_context
 
@@ -1601,7 +1601,7 @@ class PandasEngine(Engine):
 
             from odibi.writers.sql_server_writer import SqlServerMergeWriter
 
-            writer = SqlServerMergeWriter(connection)
+            writer = SqlServerMergeWriter(connection, insert_options=sql_insert_options(options))
             ctx.debug(
                 "Executing SQL Server MERGE (Pandas)",
                 target=table,
@@ -1642,7 +1642,7 @@ class PandasEngine(Engine):
             from odibi.writers.sql_server_writer import SqlServerMergeWriter
 
             overwrite_options = options.get("overwrite_options")
-            writer = SqlServerMergeWriter(connection)
+            writer = SqlServerMergeWriter(connection, insert_options=sql_insert_options(options))
 
             ctx.debug(
                 "Executing SQL Server enhanced overwrite (Pandas)",
@@ -1687,14 +1687,12 @@ class PandasEngine(Engine):
         elif mode == "fail":
             if_exists = "fail"
 
-        chunksize = options.get("chunksize", 1000)
-
         connection.write_table(
             df=df,
             table_name=table_name,
             schema=schema,
             if_exists=if_exists,
-            chunksize=chunksize,
+            **sql_insert_options(options),
         )
         return None
 

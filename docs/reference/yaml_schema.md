@@ -1832,7 +1832,7 @@ write:
 | **auto_create_schema** | bool | No | `False` | Auto-create schema if it doesn't exist (Phase 4). Runs CREATE SCHEMA IF NOT EXISTS. |
 | **auto_create_table** | bool | No | `False` | Auto-create target table if it doesn't exist (Phase 4). Infers schema from DataFrame. |
 | **schema_evolution** | Optional[ForwardRef('[SqlServerSchemaEvolutionConfig](#sqlserverschemaevolutionconfig)')] | No | - | Schema evolution configuration (Phase 4). Controls handling of schema differences. |
-| **batch_size** | Optional[int] | No | - | Batch size for staging table writes (Phase 4). Chunks large DataFrames for memory efficiency. |
+| **batch_size** | Optional[int] | No | - | Rows per write call for Pandas/Polars first-load and staging writes, and the Spark JDBC batchsize. Bounds client memory; write.options.chunksize bounds each INSERT inside a call. |
 | **primary_key_on_merge_keys** | bool | No | `False` | Create a clustered primary key on merge_keys when auto-creating table. Enforces uniqueness. |
 | **index_on_merge_keys** | bool | No | `False` | Create a nonclustered index on merge_keys. Use if primary key already exists elsewhere. |
 | **incremental** | bool | No | `False` | Enable incremental merge optimization. When True, reads target table's keys and hashes to determine which rows changed, then only writes changed rows to staging. Significantly faster when few rows change between runs. |
@@ -1907,7 +1907,7 @@ write:
 | **auto_create_schema** | bool | No | `False` | Auto-create schema if it doesn't exist (Phase 4). Runs CREATE SCHEMA IF NOT EXISTS. |
 | **auto_create_table** | bool | No | `False` | Auto-create target table if it doesn't exist (Phase 4). Infers schema from DataFrame. |
 | **schema_evolution** | Optional[[SqlServerSchemaEvolutionConfig](#sqlserverschemaevolutionconfig)] | No | - | Schema evolution configuration (Phase 4). Controls handling of schema differences. |
-| **batch_size** | Optional[int] | No | - | Batch size for writes (Phase 4). Chunks large DataFrames for memory efficiency. |
+| **batch_size** | Optional[int] | No | - | Rows per write call for Pandas/Polars overwrites, and the Spark JDBC batchsize. Bounds client memory; write.options.chunksize bounds each INSERT inside a call. |
 | **bulk_copy** | bool | No | `False` | Enable bulk copy mode for fast writes. Writes data to ADLS as staging file, then uses BULK INSERT. 10-50x faster than JDBC for large datasets. Requires staging_connection. |
 | **staging_connection** | Optional[str] | No | - | Connection name for staging files (ADLS/Blob storage). Required when bulk_copy=True. The connection must have write access. |
 | **staging_path** | Optional[str] | No | - | Path prefix for staging files. Defaults to 'odibi_staging/bulk'. Files are automatically cleaned up after successful load. |
